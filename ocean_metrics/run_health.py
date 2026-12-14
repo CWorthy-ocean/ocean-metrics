@@ -2668,14 +2668,18 @@ def _rule_bound(rule: Rule) -> str:
 def _bound_text(variable: str, limits: Limits) -> str:
     """Return the bound a variable's "bad" count is measured against, short.
 
-    The bounds of the report rules of its ``ranges`` limit (every rule, for a limit
-    with no report rule); a boundary-layer depth lies between 0 and the local depth.
+    The bounds of the report rules of its ``ranges`` limit, then its stop rules
+    (``stop`` before them): a cell outside either is counted. A boundary-layer depth
+    lies between 0 and the local depth.
     """
     if variable in _LAYER_DEPTHS:
         return "0 to depth"
     limit = limits.range_for(variable)[1]
-    rules = limit.report or [r for _, r in limit.rules()]
-    return "; ".join(_rule_bound(r) for r in rules)
+    return "; ".join(
+        ("stop " if level == "stop" else "") + _rule_bound(r)
+        for level, r in limit.rules()
+        if level in ("report", "stop")
+    ) or "; ".join(_rule_bound(r) for r in limit.info)
 
 
 def _tick_label(ax):

@@ -166,10 +166,10 @@ class Rule(BaseModel):
                 raise ValueError(
                     f"a rule's {key}: must be a finite number, got {value}"
                 )
-        if not math.isfinite(self.share_pct) or self.share_pct > 100:
+        if not math.isfinite(self.share_pct) or self.share_pct >= 100:
             raise ValueError(
-                f"a rule's share_pct: is a percentage of cells (0 to 100), got "
-                f"{self.share_pct}"
+                f"a rule's share_pct: is the percentage of cells that may be outside it "
+                f"(0 to under 100: at 100 it could never apply), got {self.share_pct}"
             )
         if self.below is not None and self.above is not None:
             if self.below > self.above:
@@ -386,7 +386,9 @@ class Limits(BaseModel):
     _origin: dict[tuple[str, str], str] = PrivateAttr(default_factory=dict)
     #: what :meth:`info` reports
     _files: dict[str, Any] = PrivateAttr(default_factory=dict)
-    #: ``(section, name)`` of every entry a lookup has returned (see :meth:`unused`)
+    #: ``(section, name)`` of every entry a lookup has returned (see :meth:`unused`).
+    #: Lookups add to it, so they stay on the calling thread: the scans resolve every
+    #: variable's rules before their worker threads start.
     _used: set[tuple[str, str]] = PrivateAttr(default_factory=set)
 
     @model_validator(mode="after")

@@ -655,7 +655,7 @@ def test_a_blank_limits_key_is_a_schema_error():
         _suite({"check": {"call": "a:b"}}, limits=" ")
 
 
-def test_a_site_entry_that_judged_nothing_is_named_in_a_warning(tmp_path, hook):
+def test_a_site_entry_that_judged_nothing_is_named_in_the_log(tmp_path, hook):
     module = hook(MEASURE_HOOK)
     _limits_file(
         tmp_path,
@@ -668,8 +668,9 @@ def test_a_site_entry_that_judged_nothing_is_named_in_a_warning(tmp_path, hook):
         """,
     )
     page = {"title": "CFL", "check": {"call": f"{module}:cfl"}}
-    with pytest.warns(UserWarning, match="judged nothing") as caught:
-        _run(tmp_path, [page], limits="site-limits.yaml")
-    (message,) = [str(w.message) for w in caught if "judged nothing" in str(w.message)]
+    result = _run(tmp_path, [page], limits="site-limits.yaml")
+    (message,) = [
+        line for line in result.log.read_text().splitlines() if "judged nothing" in line
+    ]
     assert "checks: project.cfl_hotspot" in message and "ranges: tmep" in message
     assert "project.cfl_hotspots," not in message

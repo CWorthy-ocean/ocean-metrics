@@ -48,6 +48,7 @@ circle so a river at the dateline is not placed at longitude 0.
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import textwrap
@@ -74,6 +75,19 @@ __all__ = [
 ]
 
 
+@functools.cache
+def _river_bounds() -> dict[str, tuple[float, float]]:
+    return {
+        tracer: limit.report_bounds()
+        for tracer, limit in load().rivers.items()
+        if tracer != "*"
+    }
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), "RIVER_BOUNDS"})
+
+
 def __getattr__(name: str) -> Any:
     """Build :data:`RIVER_BOUNDS` from the shipped limits when it is first asked for.
 
@@ -85,11 +99,7 @@ def __getattr__(name: str) -> Any:
     use, so importing the package reads no file.
     """
     if name == "RIVER_BOUNDS":
-        return {
-            tracer: limit.report_bounds()
-            for tracer, limit in load().rivers.items()
-            if tracer != "*"
-        }
+        return _river_bounds()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

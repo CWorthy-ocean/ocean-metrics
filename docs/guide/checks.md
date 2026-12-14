@@ -260,6 +260,8 @@ way back after a `stop`: change the limit (with its basis), and run the check ag
 `share_pct` outside 0 to 100, a `ranges:` entry named with a boundary side (`temp_south`:
 the side is dropped before a lookup, so name it `temp`), a `checks:` entry for a check
 judged by its ranges (`health.range`), and a `health.step` entry with no `above:` are
-refused when the file loads. A name that nothing in the run looks up (a misspelled
-variable or check id) cannot be told from a project's own, so a run warns, in its log,
-about every entry of the site file that judged nothing.
+refused when the file loads, as is a `share_pct` of 100 or more. A name that nothing in
+the run looks up (a misspelled variable or check id, or an entry for another suite's
+pages) cannot be told from a project's own, so a run lists, in its log, every entry of
+the site file that judged nothing in it. A `where:` rule that counts no cell (no water
+that deep) does not apply.

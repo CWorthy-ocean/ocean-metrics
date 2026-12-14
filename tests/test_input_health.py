@@ -647,7 +647,7 @@ def test_a_site_profile_changes_the_counts_the_level_and_the_cache_key(
     assert called == ["Tair"]  # only Tair's rules changed: the other six hit the cache
     row = _row(narrowed, "Tair")
     assert row["worst_pct_bad"] > default["worst_pct_bad"]
-    assert row["bound"] == "−60 to 10.4"
+    assert row["bound"] == "−60 to 10.4; stop ≤ 70"  # a cell outside either counts
     assert row["range_level"] == "stop"
     record = {r.quantity: r for r in narrowed.checks() if r.id == "inputs.range"}
     assert record["Tair"].level == "stop"

@@ -326,6 +326,7 @@ def test_a_stop_only_rule_shows_its_cells_in_the_table(tmp_path, plant):
         ("ranges: {t: {report: {above: .inf}, basis: b}}", "finite"),
         ("ranges: {t: {report: {below: 0, share_pct: .inf}, basis: b}}", "share_pct"),
         ("ranges: {t: {report: {below: 0, share_pct: 150}, basis: b}}", "share_pct"),
+        ("ranges: {t: {report: {below: 0, share_pct: 100}, basis: b}}", "never apply"),
         ("ranges: {temp_south: {report: {below: 0}, basis: b}}", "name it 'temp'"),
         ("checks: {health.range: {report: {above: 0}, basis: b}}", "ranges"),
         ("checks: {rivers.range: {report: {above: 0}, basis: b}}", "ranges"),

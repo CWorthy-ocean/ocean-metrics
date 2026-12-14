@@ -1825,12 +1825,12 @@ def run_suite(
         has_checks = any(p.kind in _pages.CHECK_KINDS for p in expanded)
         unused = limits.unused()
         if unused and has_checks:
-            # a misspelled name in the site file judges nothing and says nothing
-            warnings.warn(
-                "limits: these entries of "
-                f"{limits.info()['file']} judged nothing in this run: "
-                + ", ".join(unused),
-                stacklevel=2,
+            # A misspelled name in the site file judges nothing and says nothing; a
+            # profile shared by several suites also holds entries this one never
+            # needs, so this is a line in the log, not a warning.
+            print(
+                f"limits: entries of {limits.info()['file']} that judged nothing in "
+                f"this run: {', '.join(unused)}"
             )
         verdict = _checks.verdict(records) if has_checks else None
         _checks.write(

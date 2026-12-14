@@ -206,11 +206,17 @@ def _side_text(low: float, high: float) -> str:
 
 
 def _bound_text(limit: Limit) -> str:
-    """Return the report rules a variable's "bad" percentage is measured against, short."""
+    """Return the rules a variable's "bad" percentage is measured against, short.
+
+    The report rules, then any stop rules (``stop`` before them): a cell outside
+    either is counted.
+    """
     texts = [
-        _side_text(*r.bounds())
+        ("stop " if level == "stop" else "")
+        + _side_text(*r.bounds())
         + (f" ({r.where.text()})" if r.where is not None else "")
-        for r in limit.report
+        for level, r in limit.rules()
+        if level in ("report", "stop")
     ]
     return "; ".join(texts) or "no report limit"
 
