@@ -195,6 +195,33 @@ those with `keep="latest-per-file"`. It is safe to point at a run still writing 
 a file that fails to open is skipped with a warning. See [kerchunk](kerchunk.md) for
 remote files, chunk sizes and read speed.
 
+### Averaged ROMS output
+
+A record of averaged output (`_avg`, `_bgc_avg`, `_cdr`) is read at the middle of its
+averaging window: a daily mean of 1 January is stamped 1 January 12:00, whatever time
+the model wrote it with, and run health, `select=` and time matching all see that time.
+ucla-roms writes each record's window (`avg_begin_time`, `avg_end_time`) in every
+averages file from 0.16.0 (in `_cdr` output from 0.13.1), and the window is read from
+the file, as is the catalog's time coverage. A `_cdr` file written without averaging
+leaves the window empty and is read as snapshots.
+
+Older output has no window, so declare where its stamps fall with `time_stamp`:
+`"end"` for `_bgc_avg` and `_cdr` (ucla-roms stamps them at the window end),
+`"center"` for physics `_avg`, or `"start"`. A `"start"` or `"end"` record moves to the
+middle by half the record spacing; a `"center"` one keeps its stamp, which for physics
+`_avg` is half a model step past the middle. Declare it on each averaged entry, not
+on a whole run: history and restart files ignore it, but a `_bgc` snapshot file says
+nothing that marks it as snapshots, so it would be shifted too:
+
+```python
+build.add_source(cat, "old_bgc", "refs/old_bgc.parquet", time_stamp="end")
+```
+
+Without a window or `time_stamp`, records keep the times they were written with.
+Reading old physics `_avg` or `_bgc_avg` output that way warns. `_cdr` output older
+than 0.13.1 says nothing in the file about being averaged, so it reads without a
+warning, one window late: declare `time_stamp="end"` on it.
+
 ### Keep a model run's catalog current
 
 `build.ensure_catalog` builds a run's catalog the first time and rebuilds it only when the
