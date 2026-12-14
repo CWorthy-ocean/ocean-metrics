@@ -74,13 +74,17 @@ def test_the_limit_is_kept_as_plain_json_values():
 
 
 def test_one_record_that_is_not_json_never_costs_the_others(tmp_path):
-    odd = _record("stop", id="p.odd", where={"thing": object()})
+    odd = _record("pass", id="p.odd", where={"thing": object()})
     path = tmp_path / "checks.json"
     checks.write(path, [_record("stop", id="p.ok"), odd], verdict="stop", limits=None)
     got = {r["id"]: r for r in json.loads(path.read_text())["checks"]}
     assert got["p.ok"]["level"] == "stop"
     assert got["p.odd"]["level"] == checks.UNEVALUATED
     assert "could not be written" in got["p.odd"]["message"]
+    # a stop that cannot be written is still a stop
+    bad_stop = _record("stop", id="p.bad", where={"thing": object()})
+    checks.write(path, [bad_stop], verdict="stop", limits=None)
+    assert json.loads(path.read_text())["checks"][0]["level"] == "stop"
 
 
 def test_where_is_kept_as_plain_json_values():

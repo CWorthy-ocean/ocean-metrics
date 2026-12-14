@@ -301,7 +301,11 @@ def as_json(record: CheckRecord) -> dict[str, Any]:
 
 
 def _writable(record: CheckRecord) -> CheckRecord:
-    """Return ``record``, or an ``unevaluated`` one in its place if it is not JSON."""
+    """Return ``record``, or a plain one in its place if it is not JSON.
+
+    The stand-in keeps a ``stop`` (a gate must still see it) and is ``unevaluated``
+    otherwise.
+    """
     try:
         as_json(record)
     except ValueError as exc:
@@ -309,7 +313,7 @@ def _writable(record: CheckRecord) -> CheckRecord:
             id=record.id,
             source=str(record.source),
             quantity=str(record.quantity),
-            level=UNEVALUATED,
+            level="stop" if record.level == "stop" else UNEVALUATED,
             message=f"this record could not be written: {exc}",
         )
     return record
