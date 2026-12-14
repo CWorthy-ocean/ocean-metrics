@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sys
 import types
+from decimal import Decimal
 
 import matplotlib
 
@@ -50,6 +51,26 @@ def test_a_value_that_is_not_finite_cannot_be_judged(bad):
     assert r.level == checks.UNEVALUATED
     assert r.value is None
     assert "could not be judged" in r.message
+
+
+def test_a_stop_without_a_finite_value_still_stops():
+    # after a blow-up the number a check judges may itself be NaN: the stop stands
+    r = _record("stop", value=np.nan, message="max CFL")
+    assert r.level == "stop" and r.value is None
+    assert "could not be judged" in r.message
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", Decimal("NaN")])
+def test_a_value_given_as_text_or_decimal_is_judged_for_its_number(bad):
+    r = _record("pass", value=bad)
+    assert r.level == checks.UNEVALUATED and r.value is None
+    assert _record("pass", value="3.5").value == 3.5
+
+
+def test_the_limit_is_kept_as_plain_json_values():
+    r = _record("report", limit={"above": np.int64(3), "rules": [np.float32(1.5)]})
+    assert r.limit == {"above": 3, "rules": [1.5]}
+    json.dumps(r.model_dump(mode="json"), allow_nan=False)
 
 
 def test_where_is_kept_as_plain_json_values():
@@ -329,6 +350,63 @@ def test_a_check_page_skipped_before_drawing_is_unevaluated(
     assert result.pages[0].status == "skipped"
     assert result.verdict == checks.UNEVALUATED
     assert [r.id for r in result.checks] == ["health.page"]
+
+
+def test_a_scan_whose_records_fail_is_unevaluated_and_still_draws(
+    tmp_path, fake_health
+):
+    by_source, _ = fake_health
+
+    class Broken(list):
+        def __iter__(self):
+            raise RuntimeError("a bug in checks()")
+
+    by_source["run"] = Broken()
+    with pytest.warns(UserWarning, match="no check records"):
+        result = _run(tmp_path, [{"title": "H", "health": {"draw": "summary"}}])
+    assert result.pages[0].status == "ok"  # the figures did not pay for it
+    (record,) = result.checks
+    assert record.level == checks.UNEVALUATED and "a bug in checks()" in record.message
+
+
+def test_a_run_that_fails_early_leaves_no_old_verdict(tmp_path, fake_health):
+    by_source, _ = fake_health
+    by_source["run"] = [_record("pass")]
+    page = {"title": "H", "health": {"draw": "summary"}}
+    first = _run(tmp_path, [page])
+    assert json.loads(first.checks_file.read_text())["verdict"] == "pass"
+    # the same suite, now broken where it expands: no report is drawn at all
+    with pytest.raises(ValueError, match="placeholder"):
+        _run(tmp_path, [page, {"title": "{nope}", "health": {"draw": "summary"}}])
+    assert not first.checks_file.exists()
+
+
+def test_a_run_that_dies_partway_keeps_what_it_found(
+    tmp_path, fake_health, monkeypatch
+):
+    from ocean_metrics.suites import report
+
+    by_source, _ = fake_health
+    by_source["run"] = [_record("stop", id="health.nonfinite")]
+    calls = {"n": 0}
+    emit = report.PdfReport.emit
+
+    def emit_once(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise RuntimeError("disk full")
+        return emit(self, *a, **k)
+
+    monkeypatch.setattr(report.PdfReport, "emit", emit_once)
+    pages = [
+        {"title": "Found", "health": {"draw": "summary"}},
+        {"title": "Dies", "health": {"draw": "integrity"}},
+    ]
+    with pytest.raises(RuntimeError, match="disk full"):
+        _run(tmp_path, pages)
+    written = json.loads((tmp_path / "out" / "checks" / "checks.json").read_text())
+    assert written["complete"] is False and written["verdict"] is None
+    assert [r["level"] for r in written["checks"]] == ["stop"]
 
 
 def test_a_suite_without_check_pages_has_no_verdict(tmp_path, fake_health):

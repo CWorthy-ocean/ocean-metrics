@@ -864,6 +864,15 @@ def _check_lines(verdict: str | None, records: list[Any]) -> list[str]:
     return lines
 
 
+def _output_dir(suite: Any) -> Path:
+    """Return the folder a suite's report folders go in (``output_dir:``, or the default)."""
+    from ocean_metrics import outputs
+
+    return (
+        Path(suite.output_dir).expanduser() if suite.output_dir else outputs.base_dir()
+    )
+
+
 def _resolve_catalog_dirs(entries: list[str], suite_path: Path) -> list[Path]:
     """Resolve a suite's ``catalog_search_paths:`` entries to absolute directories, in
     YAML order.
@@ -1317,6 +1326,11 @@ def run_suite(
     )
     smoke_sources: list[str] | None = None
     smoke_dir: Path | None = None
+    if not list_only and not suite.timestamped_dir:
+        # The verdict of the run before must not outlive it: a run that fails before
+        # it writes its own checks.json (a refresh, an expand error) leaves none.
+        old = _output_dir(suite) / outputs.slug(suite.name + mode_tag) / "checks.json"
+        old.unlink(missing_ok=True)
 
     with _capture_terminal() as cap, contextlib.ExitStack() as stack:
         catalog_dirs = _resolve_catalog_dirs(suite.catalog_search_paths, path)
@@ -1501,11 +1515,7 @@ def run_suite(
                     print(f"      will be skipped: {p.problem}")
             return SuiteResult(pages=expanded)
 
-        output_dir = (
-            Path(suite.output_dir).expanduser()
-            if suite.output_dir
-            else outputs.base_dir()
-        )
+        output_dir = _output_dir(suite)
         output_dir.mkdir(parents=True, exist_ok=True)
         if suite.timestamped_dir:
             report_dir = output_dir / _report_dir_name(
@@ -1570,6 +1580,7 @@ def run_suite(
             modes=modes or None,
             complete=False,
         )
+        finished = {"done": False}
 
         pdf_path = (report_dir / "report.pdf") if suite.pdf else None
         pooled_records: list[dict[str, Any]] = []
@@ -1584,6 +1595,22 @@ def run_suite(
             "objects": {},
             "checks": {},
         }
+
+        def keep_what_was_found() -> None:
+            # A run that raises partway still leaves the records it made (a stop found
+            # before the failure among them), marked incomplete and with no verdict.
+            if not finished["done"]:
+                found = [r for f in run_context["checks"].values() for r in f]
+                _checks.write(
+                    checks_path,
+                    [_checks.judge(r) for r in found],
+                    verdict=None,
+                    limits=_LIMITS_INFO,
+                    modes=modes or None,
+                    complete=False,
+                )
+
+        stack.callback(keep_what_was_found)
 
         from ocean_metrics.suites.report import PDF_DPI, PNG_DPI, SMOKE_DPI, PdfReport
 
@@ -1764,6 +1791,7 @@ def run_suite(
             limits=_LIMITS_INFO,
             modes=modes or None,
         )
+        finished["done"] = True
         for line in _check_lines(verdict, records):
             print(line)
 

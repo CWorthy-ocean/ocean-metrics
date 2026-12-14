@@ -29,7 +29,7 @@ A record ({class}`~ocean_metrics.checks.CheckRecord`) has these fields:
 | `id` | the check that made it: `health.range`, `inputs.nonfinite`, `rivers.placement` |
 | `source` | what it read: a catalog source, a file or a folder |
 | `quantity` | the variable judged (`temp`, `KE`, `river_volume`), or `(all)` |
-| `value` | the number judged: a share of cells in percent, a count, a ratio. `None` when the check has no number |
+| `value` | the number judged: a share of cells in percent, a count, a ratio. `None` when the check has no number; a NaN is kept as `None` and makes the record `unevaluated`, unless its check said `stop` |
 | `where` | where the finding is: `time`, `lon`, `lat`, `depth` of the worst case |
 | `when` | the window the check covered, `start/end` |
 | `limit` | the limit that judged it, with its `basis` (why that number) |
@@ -76,8 +76,9 @@ of its figures the suite draws. A run writes them to `checks.json` in the report
 ```
 
 The records are listed worst first. `modes` says whether the run was a test (`--smoke`,
-`--only`), so a test-mode verdict is never taken for a real one. A run that stops partway
-leaves `"complete": false` and no verdict, never the previous run's. The run log ends
+`--only`), so a test-mode verdict is never taken for a real one. A run removes the previous
+run's `checks.json` as it starts, and a run that stops partway leaves `"complete": false`,
+no verdict, and the records it had made, so a `stop` found before the failure is kept. The run log ends
 with the verdict and one line per record that is not `pass` or `info`.
 
 From Python, {func}`~ocean_metrics.suites.run.run_suite` returns the same:

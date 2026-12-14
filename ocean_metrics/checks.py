@@ -16,7 +16,7 @@ A suite run collects every record into ``checks.json`` beside its report and giv
 **verdict**, the worst level of all its records, in the order of
 :data:`VERDICT_ORDER`: could-not-evaluate ranks above ``report`` and below ``stop``.
 The verdict is separate from the run's exit code, which says whether the pages drew.
-See "Checks and the verdict" in ``docs/guide/suites.md``.
+See ``docs/guide/checks.md``.
 """
 
 from __future__ import annotations
@@ -138,7 +138,9 @@ class CheckRecord(BaseModel):
     value
         The number judged, in the check's own terms (a percentage of cells, a count, a
         maximum); ``None`` when the check has no number. A value that is NaN or
-        infinite makes the record ``unevaluated``: it cannot be judged.
+        infinite cannot be judged: it is kept as ``None``, and the record is
+        ``unevaluated`` unless its check gave it ``stop`` (a run that blew up may have
+        no finite number left to judge, and that must still stop).
     where
         Where the finding is, as plain values (``{"time": ..., "lon": ..., "lat":
         ..., "depth": ...}``); empty for the whole domain.
@@ -148,8 +150,8 @@ class CheckRecord(BaseModel):
     limit
         The limit that judged it, with its basis.
     level
-        One of :data:`LEVELS`, or ``unevaluated``. ``None`` from a check that leaves
-        the level to its limit; :func:`judge` sets it.
+        One of :data:`LEVELS`, or ``unevaluated``. ``None`` from a check that gives no
+        level; :func:`judge` then makes it ``unevaluated``.
     message
         What was found, in plain words.
     """
@@ -171,30 +173,51 @@ class CheckRecord(BaseModel):
     def _non_finite_cannot_be_judged(cls, data: Any) -> Any:
         if not isinstance(data, dict):
             return data
-        if isinstance(data.get("where"), dict):
-            plain = {k: _plain(v) for k, v in data["where"].items()}
-            data = {**data, "where": {k: v for k, v in plain.items() if v is not None}}
-        value = data.get("value")
-        if (
-            isinstance(value, numbers.Real)
-            and not isinstance(value, bool)
-            and not math.isfinite(float(value))
-        ):
+        for key in ("where", "limit"):  # plain JSON values, NaN dropped
+            if isinstance(data.get(key), dict):
+                data = {**data, key: _plain(data[key])}
+        number = _number(data.get("value"))
+        if number is not None and not math.isfinite(number):
             data = {
                 **data,
                 "value": None,
-                "level": UNEVALUATED,
-                "message": f"{data.get('message', '')} (its value is {float(value)}, "
+                "level": "stop" if data.get("level") == "stop" else UNEVALUATED,
+                "message": f"{data.get('message', '')} (its value is {number}, "
                 "so it could not be judged)".lstrip(),
             }
         return data
 
 
+def _number(value: Any) -> float | None:
+    """Return ``value`` as the float pydantic would make of it, or ``None`` if none.
+
+    So a value given as text (``"nan"``) or a :class:`~decimal.Decimal` is seen for
+    the number it is before it is judged.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (numbers.Number, str)) and not hasattr(value, "__float__"):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None  # not a number: pydantic says so
+
+
 def _plain(value: Any) -> Any:
-    """Return ``value`` as a plain JSON value: a time as ISO text, NaN as ``None``."""
+    """Return ``value`` as plain JSON: times as ISO text, numpy scalars as Python ones.
+
+    Mappings and lists are walked; a NaN (or NaT) becomes ``None``, and a mapping
+    drops the keys that hold one.
+    """
+    if isinstance(value, dict):
+        out = {str(k): _plain(v) for k, v in value.items()}
+        return {k: v for k, v in out.items() if v is not None}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
     if hasattr(value, "isoformat"):  # datetime, pandas Timestamp
         return None if value != value else value.isoformat()  # NaT != NaT
-    if hasattr(value, "item") and not isinstance(value, (list, dict, str)):
+    if hasattr(value, "item") and not isinstance(value, str):
         value = value.item()  # a numpy scalar
     if isinstance(value, float) and not math.isfinite(value):
         return None
