@@ -249,8 +249,9 @@ checks:
   health.layer_depth:
     report: {above: 0.1}
     basis: >-
-      A boundary-layer depth (hbls, hbbl) lies between 0 and the local depth of the
-      water. The value is the percent of ocean cells outside that at the worst restart;
+      A boundary-layer depth (hbls, hbbl) lies between 0 and the deepest water column
+      (h + zeta) of its cell and the eight around it, since KPP smooths it across
+      them. The value is the percent of ocean cells outside that at the worst restart;
       over 0.1% is a problem, not a rounding at the bottom.
   health.step:
     report: {above: 20}

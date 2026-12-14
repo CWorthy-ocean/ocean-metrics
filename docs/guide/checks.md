@@ -55,7 +55,8 @@ stops a run by itself.
 
 Which level a finding gets is decided by the [limits](#limits), not by the code. (A few
 detection details stay in the code: a sudden step must also change a series by 0.1%,
-and a boundary-layer depth is bounded by the local depth of the water.) The shipped
+and a boundary-layer depth is bounded by the deepest water column around its cell,
+since ROMS' KPP smooths it across neighboring cells.) The shipped
 defaults give:
 
 - **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
