@@ -577,11 +577,11 @@ def _netcdf3_fills(vds, parser):
     virtualizarr's ``NetCDF3Parser`` (2.8.0) records the dtype's zero for such a
     variable instead, and xarray masks a reference's fill as ``_FillValue``: every exact
     0 read back as NaN (MARBL pH in the cells MARBL skips, a grid's ``mask_rho`` on
-    land, an integer flag). The default fill is what the HDF parser records for a netCDF-4
-    variable without one, so a netCDF-3 file now reads through its reference as the
-    same data written as netCDF-4 does. A declared ``_FillValue`` is already the
-    parser's, and text (``char``) keeps its own. Anything ``parser`` did not read as
-    netCDF-3 is returned unchanged.
+    land, an integer flag). The default fill is what the HDF parser records for a
+    netCDF-4 variable without one, so a netCDF-3 file now reads through its reference
+    as the same data written as netCDF-4 does. A declared ``_FillValue`` is already
+    the parser's, and text (``char``) keeps its own. Anything ``parser`` did not read
+    as netCDF-3 is returned unchanged.
     """
     import dataclasses
 
@@ -4157,10 +4157,10 @@ def _forcing_reference(
     sidecar matches the call exactly; a touched or added file, a reference built by an
     older ocean-metrics, or any other difference, rebuilds it. The stale sidecar is
     removed *before* the rebuild and the new one written (temp file, ``os.replace``)
-    only *after* it
-    succeeds, so a crash never leaves a sidecar vouching for a broken reference. A file
-    that looks unfinished (:func:`_partition_unfinished`) raises rather than being left
-    out, so the sidecar always describes every file the reference holds.
+    only *after* it succeeds, so a crash never leaves a sidecar vouching for a broken
+    reference. A file that looks unfinished (:func:`_partition_unfinished`) raises
+    rather than being left out, so the sidecar always describes every file the
+    reference holds.
 
     ``subchunk`` (``{dim: chunk length}``, passed to :func:`make_kerchunk`) splits each
     file's stored chunks, e.g. ``{"bry_time": 1}``. Files whose time chunks differ in
