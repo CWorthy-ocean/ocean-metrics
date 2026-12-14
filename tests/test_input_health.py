@@ -706,7 +706,7 @@ def test_a_where_rule_counts_only_the_cells_it_keeps_and_needs_a_bottom_depth(
 
     def without_depth(*args):
         src = real(*args)
-        src.depth = None  # a grid with no vertical coordinate: no bottom depth
+        src.bottom = src.depth = None  # a grid with no h: no bottom depth
         return src
 
     monkeypatch.setattr(input_integrity, "_open_source", without_depth)

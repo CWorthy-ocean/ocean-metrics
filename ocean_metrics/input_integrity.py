@@ -16,8 +16,9 @@ stop rules. The scan applies every rule to every ocean cell of every scanned ste
 counts, per rule, the cells it counts (all, or those its ``where`` keeps by the depth of
 the bottom) and how many are outside it. A rule applies when its worst share of cells
 outside, over the steps, is more than its ``share_pct``; a variable's range level is
-the most severe level with a rule that applies. ``bound`` and ``pct_bad`` are the
-first report rule's. The other checks (NaN, copy, all zero, constant, repeat) are
+the most severe level with a rule that applies. ``bound`` is the report rules in
+words, and ``pct_bad`` the share of cells outside any report or stop rule (of all ocean
+cells). The other checks (NaN, copy, all zero, constant, repeat) are
 judged by the ``checks:`` entries of the same limits.
 
 Each variable is read a time step (or a few) at a time, and for a 3-D field a block of
@@ -66,7 +67,7 @@ import pandas as pd
 
 from ocean_metrics.checks import UNEVALUATED, CheckRecord, judge
 from ocean_metrics.config import INPUT_DRAWS
-from ocean_metrics.limits import Limit, Limits, Rule, load
+from ocean_metrics.limits import Limit, Limits, Rule, count_cells, resolve
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.run_health import (
     _FIG_MAX_H,
@@ -190,7 +191,7 @@ def bounds(variable: str, limits: Limits | None = None) -> tuple[float, float]:
     ``inf`` is no bound on that side, and a variable with no report rule is
     ``(-inf, inf)``.
     """
-    limit = (limits or load()).range_for(variable)[1]
+    limit = resolve(limits).range_for(variable)[1]
     return limit.report_bounds()
 
 
@@ -247,6 +248,7 @@ class _Source:
     lon: np.ndarray | None
     lat: np.ndarray | None
     depth: tuple | None  # (h, sigma_r, Cs_r, hc, Vtransform, s_dim), or None
+    bottom: np.ndarray | None = None  # h, the depth of the bottom (eta_rho, xi_rho)
     thinned: bool = False
     #: Each variable cut to the scanned steps, ``{std: (array, start)}``; see
     #: :func:`_array`.
@@ -405,6 +407,7 @@ def _open_source(entry: dict, time, max_steps: int | None) -> _Source:
         lon=lon,
         lat=lat,
         depth=depth,
+        bottom=h,
         thinned=thinned,
     )
 
@@ -543,24 +546,12 @@ def _stats(
     bottom on the same points (``None``: unknown). ``rule_counts`` has one ``[n_out,
     n_in]`` row per rule: the finite ocean cells the rule counts (all of them, or those
     its ``where`` keeps) and how many of those are outside it. A rule with a ``where``
-    and no ``h`` counts ``[0, 0]``. ``n_bad`` is the cells outside any report rule.
+    and no ``h`` counts ``[0, 0]`` (:func:`ocean_metrics.limits.count_cells`). ``n_bad``
+    is the cells outside any report or stop rule.
     """
     fin = np.isfinite(x)
     fin &= ok
-    bad = np.zeros(x.shape, dtype=bool)
-    counts = np.zeros((len(rules), 2), dtype=np.int64)
-    for k, (level, rule) in enumerate(rules):
-        if rule.where is None:
-            inside = fin
-        elif h is None:
-            continue
-        else:
-            inside = fin & rule.where.mask(h)
-        out = rule.outside(x) & inside
-        counts[k] = (np.count_nonzero(out), np.count_nonzero(inside))
-        if level == "report":
-            bad |= out
-        del out
+    counts, n_bad = count_cells(rules, x, fin, h)
     n_ok = int(ok.sum()) * (x.size // ok.size)
     n_fin = int(np.count_nonzero(fin))
     n_nan = int(np.count_nonzero(np.isnan(x) & ok)) if n_fin < n_ok else 0
@@ -571,7 +562,7 @@ def _stats(
         "n_nan": n_nan,
         "n_inf": n_ok - n_fin - n_nan,
         "n_neg": int(np.count_nonzero(xs < 0)),
-        "n_bad": int(np.count_nonzero(bad)),
+        "n_bad": n_bad,
         "rule_counts": counts,
         "n_nonzero": int(np.count_nonzero(xs)),
         "total": float(xs.sum()),
@@ -593,9 +584,9 @@ def _bottom(src: _Source, kind: str) -> np.ndarray | None:
 
     From the source's grid; at a u or v point the mean of its two rho neighbors.
     """
-    if src.depth is None:
+    h = src.bottom
+    if h is None:
         return None
-    h = src.depth[0]
     if kind == "u":
         return 0.5 * (h[:, :-1] + h[:, 1:])
     if kind == "v":
@@ -812,6 +803,16 @@ def _file_stamp(src: _Source) -> list:
     return [stat.st_size, stat.st_mtime_ns]
 
 
+def _bottom_hash(src: _Source, v: _Var, limits: Limits) -> str | None:
+    """Return a hash of the bottom depth if a rule of ``v`` counts by it, else ``None``."""
+    rules = limits.range_for(v.native)[1].rules()
+    if not any(r.where is not None for _, r in rules):
+        return None
+    if src.bottom is None:
+        return "unknown"
+    return hashlib.sha256(np.ascontiguousarray(src.bottom).tobytes()).hexdigest()[:16]
+
+
 def _key(src: _Source, v: _Var, fingerprint: str, limits: Limits) -> str:
     """Return one variable's cache key: version, definition, steps, limit and sample."""
     steps = hashlib.sha256(json.dumps(src.positions).encode()).hexdigest()
@@ -822,8 +823,10 @@ def _key(src: _Source, v: _Var, fingerprint: str, limits: Limits) -> str:
             "definition": fingerprint,
             "variable": v.native,
             "units": v.units,
-            # the counts of out-of-range cells depend on the rules they were made by
+            # the counts of out-of-range cells depend on the rules they were made by,
+            # and a where: rule's on the bottom depth (a grid corrected in place)
             "limit": limits.fingerprint("ranges", [v.native]),
+            "bottom": _bottom_hash(src, v, limits),
             "steps": steps,
             "mask": None if src.mask is None else int(src.mask.sum()),
             "file": _file_stamp(src),
@@ -943,7 +946,7 @@ def input_health(
     from ocean_metrics import catalog
     from ocean_metrics import sources as _sources
 
-    limits = limits if limits is not None else load()
+    limits = resolve(limits)
     entries = normalize_sources(sources)
     test_mode = bool(_sources._TRUNCATE)
     if test_mode:
@@ -976,7 +979,7 @@ def input_health(
                 "label": src.label,
                 "units": {n: v.units for n, v in src.variables.items()},
                 "no_mask": src.mask is None,
-                "no_depth": src.depth is None,
+                "no_depth": src.bottom is None,
                 "thinned": src.thinned,
                 "climatology": src.months is not None,
             }
@@ -987,10 +990,6 @@ def input_health(
 
 # --------------------------------------------------------------------------------------
 # Judging a variable's range
-
-
-#: Severity of a range rule's level, least severe first.
-_LEVEL_RANK = {"info": 0, "report": 1, "stop": 2}
 
 
 def _evaluate_range(g: pd.DataFrame, limit: Limit, *, no_depth: bool) -> dict[str, Any]:
@@ -1006,37 +1005,24 @@ def _evaluate_range(g: pd.DataFrame, limit: Limit, *, no_depth: bool) -> dict[st
     """
     rules = limit.rules()
     counts = np.array([json.loads(t) for t in g["rule_counts"]], dtype=float)
-    counts = counts.reshape(len(g), len(rules), 2)
-    n_out, n_in = counts[..., 0], counts[..., 1]
-    share = np.divide(100.0 * n_out, n_in, out=np.zeros_like(n_out), where=n_in > 0)
-    worst, at = share.max(axis=0), share.argmax(axis=0)
-    result: dict[str, Any] = {
-        "level": "pass",
-        "rule": "",
-        "share": 0.0,
-        "step": 0,
-        "negative": False,
-        "unevaluated": "",
+    v = limit.evaluate(counts.reshape(len(g), len(rules), 2))
+    unevaluated = ""
+    if no_depth:
+        for level, rule in rules:
+            if rule.where is not None:
+                unevaluated = (
+                    f"the source has no bottom depth, so the {level} rule "
+                    f"({rule.text()}) could not be counted"
+                )
+                break
+    return {
+        "level": v.level,
+        "rule": v.rule.text() if v.rule is not None else "",
+        "share": v.share,
+        "step": v.step,
+        "negative": v.negative,
+        "unevaluated": unevaluated,
     }
-    best = (-1, -1.0)
-    for k, (level, rule) in enumerate(rules):
-        if rule.where is not None and no_depth and not result["unevaluated"]:
-            result["unevaluated"] = (
-                f"the source has no bottom depth, so the {level} rule "
-                f"({rule.text()}) could not be counted"
-            )
-        if worst[k] > rule.share_pct and (_LEVEL_RANK[level], worst[k]) > best:
-            best = (_LEVEL_RANK[level], float(worst[k]))
-            result.update(
-                level=level,
-                rule=rule.text(),
-                share=float(worst[k]),
-                step=int(at[k]),
-                negative=(
-                    rule.below == 0 and rule.above is None and rule.where is None
-                ),
-            )
-    return result
 
 
 # --------------------------------------------------------------------------------------
@@ -1085,7 +1071,7 @@ class InputHealth:
         self.steps = steps
         self.sources = sources
         self.test_mode = test_mode
-        self.limits = limits if limits is not None else load()
+        self.limits = resolve(limits)
         self._table: pd.DataFrame | None = None
         self._problems: list[dict] | None = None
         self._checks: list[CheckRecord] | None = None

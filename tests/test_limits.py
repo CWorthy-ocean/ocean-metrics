@@ -218,13 +218,11 @@ def test_a_checks_entry_in_a_site_file_changes_a_built_in_level(tmp_path, plant)
     assert soft.level == "report" and soft.limit["basis"] == "a site"
 
 
-def test_the_step_check_needs_a_threshold_in_its_limit(tmp_path, plant):
-    limits = load(
-        _site(tmp_path, "checks: {health.step: {report: {below: 1}, basis: x}}")
-    )
-    result = health(plant(2, -2.1), cache=False, limits=limits)
-    with pytest.raises(ValueError, match=r"health\.step"):
-        result.problems()
+def test_the_step_check_needs_a_threshold_in_its_limit(tmp_path):
+    # refused when the file loads, before any run is scanned
+    site = _site(tmp_path, "checks: {health.step: {report: {below: 1}, basis: x}}")
+    with pytest.raises(ValueError, match=r"health\.step: needs a rule with above"):
+        load(site)
 
 
 def test_a_table_counted_against_other_rules_is_an_error(tmp_path, plant):
@@ -261,3 +259,123 @@ def test_a_boundary_layer_depth_is_judged_by_its_checks_entry(tmp_path):
         """,
     )
     assert level(load(site)) == ("stop", "health.layer_depth")
+
+
+# -- review fixes: what the counts and the cache depend on ------------------------------
+
+
+def _counting(monkeypatch):
+    calls = []
+    real = run_health._scan_step
+
+    def counting(run, step, stamp, zeta):
+        calls.append(stamp)
+        return real(run, step, stamp, zeta)
+
+    monkeypatch.setattr(run_health, "_scan_step", counting)
+    return calls
+
+
+def test_a_where_rule_recounts_when_the_bottom_depth_changes(
+    tmp_path, plant, monkeypatch
+):
+    calls = _counting(monkeypatch)
+    nickname = plant(7, -2.1)  # a cell over 15 m of water
+    site = load(_site(tmp_path, D41))
+    assert _range(health(nickname, limits=site)).level == "report"
+    health(nickname)  # the defaults: no where: rule
+    assert len(calls) == 4
+    real = run_health._open_run
+
+    def corrected(ds, meta):  # the grid's h corrected in place: 10 m deeper
+        run = real(ds, meta)
+        run.h = run.h + 10.0
+        return run
+
+    monkeypatch.setattr(run_health, "_open_run", corrected)
+    assert _range(health(nickname, limits=site)).level == "stop"  # counted again
+    assert len(calls) == 6
+    health(nickname)  # no rule counts by depth: the cached steps still serve
+    assert len(calls) == 6
+
+
+def test_a_new_basis_or_share_rejudges_without_a_rescan(tmp_path, plant, monkeypatch):
+    calls = _counting(monkeypatch)
+    nickname = plant(2, -5.0)
+    first = "ranges: {temp: {report: {below: -2.0}, basis: one}}"
+    second = "ranges: {temp: {report: {below: -2.0, share_pct: 1.0}, basis: two}}"
+    assert _range(health(nickname, limits=_site(tmp_path, first))).level == "report"
+    assert len(calls) == 2
+    again = health(nickname, limits=load(_site(tmp_path, second, "two.yaml")))
+    assert len(calls) == 2  # the same bounds: the cached counts, judged anew
+    assert _range(again).level == "pass"  # one cell is under 1%
+
+
+def test_a_stop_only_rule_shows_its_cells_in_the_table(tmp_path, plant):
+    text = "ranges: {temp: {stop: {below: -2.0}, basis: x}}"
+    result = health(plant(2, -2.1), cache=False, limits=_site(tmp_path, text))
+    row = result.table().set_index("variable").loc["temp"]
+    assert row["worst_pct_bad"] > 0
+    assert _range(result).level == "stop"
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        ("ranges: {t: {report: {below: .nan}, basis: b}}", "finite"),
+        ("ranges: {t: {report: {above: .inf}, basis: b}}", "finite"),
+        ("ranges: {t: {report: {below: 0, share_pct: .inf}, basis: b}}", "share_pct"),
+        ("ranges: {t: {report: {below: 0, share_pct: 150}, basis: b}}", "share_pct"),
+        ("ranges: {temp_south: {report: {below: 0}, basis: b}}", "name it 'temp'"),
+        ("checks: {health.range: {report: {above: 0}, basis: b}}", "ranges"),
+        ("checks: {rivers.range: {report: {above: 0}, basis: b}}", "ranges"),
+    ],
+)
+def test_a_site_file_that_could_never_apply_is_refused(tmp_path, text, match):
+    with pytest.raises(ValueError, match=match):
+        load(_site(tmp_path, text))
+
+
+def test_the_limits_never_make_an_unevaluated_record_a_pass(tmp_path):
+    from ocean_metrics.checks import CheckRecord, judge
+
+    site = load(_site(tmp_path, "checks: {p.x: {report: {above: 5}, basis: b}}"))
+    said = CheckRecord(
+        id="p.x", source="s", quantity="q", value=3.0, level="unevaluated", message="m"
+    )
+    assert judge(said, site).level == "unevaluated"
+    measured = said.model_copy(update={"level": None})
+    assert judge(measured, site).level == "pass"
+    assert judge(measured.model_copy(update={"value": 7.0}), site).level == "report"
+
+
+def test_a_limits_file_path_is_taken_where_limits_are(tmp_path, plant):
+    path = _site(tmp_path, D41)
+    assert _range(health(plant(2, -2.1), cache=False, limits=path)).level == "stop"
+    assert _range(health(plant(2, -2.1), cache=False, limits=str(path))).level == "stop"
+
+
+def test_the_shared_evaluator_picks_the_most_severe_applying_rule():
+    from ocean_metrics.limits import Limit, count_cells
+
+    limit = Limit.model_validate(
+        {
+            "report": {"below": -2.0},
+            "stop": [
+                {"below": -2.0, "where": {"bottom_deeper_than": 20}},
+                {"below": -3.0},
+            ],
+            "basis": "b",
+        }
+    )
+    x = np.array([[-2.1, -2.1, 0.0, 0.0]])
+    h = np.array([[25.0, 15.0, 25.0, 15.0]])
+    counts, n_bad = count_cells(limit.rules(), x, np.isfinite(x), h)
+    assert counts.tolist() == [[2, 4], [1, 2], [0, 4]]  # report, deep stop, -3 stop
+    assert n_bad == 2
+    v = limit.evaluate([counts])
+    assert (v.level, v.rule.where.bottom_deeper_than, v.share) == ("stop", 20.0, 50.0)
+    # no h: the deep rule counts nothing; the report still applies
+    counts, _ = count_cells(limit.rules(), x, np.isfinite(x), None)
+    assert counts.tolist() == [[2, 4], [0, 0], [0, 4]]
+    assert limit.evaluate([counts]).level == "report"

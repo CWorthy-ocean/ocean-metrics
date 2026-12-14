@@ -45,9 +45,11 @@ import hashlib
 import json
 import math
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -57,14 +59,20 @@ from pydantic import (
     model_validator,
 )
 
+from ocean_metrics.checks import LEVELS
+
 __all__ = [
     "DEFAULT_FILE",
     "SECTIONS",
     "Limit",
     "Limits",
+    "RangeVerdict",
     "Rule",
     "Where",
+    "count_cells",
+    "is_ph",
     "load",
+    "resolve",
 ]
 
 #: The limits the package ships: every number the built-in checks judge by.
@@ -73,14 +81,22 @@ DEFAULT_FILE = Path(__file__).with_name("limits.yaml")
 #: The sections of a limits file, in order.
 SECTIONS = ("ranges", "rivers", "checks")
 
-#: The levels a :class:`Limit`'s rules give, least severe first.
-_RULE_LEVELS = ("info", "report", "stop")
+#: The levels a :class:`Limit`'s rules give, least severe first: the judged levels of
+#: :data:`ocean_metrics.checks.LEVELS` above ``pass``.
+_RULE_LEVELS = LEVELS[1:]
+
+#: The built-in checks judged by a ``ranges:`` or ``rivers:`` entry (or the run itself),
+#: never by a ``checks:`` entry of their own id.
+_NOT_CHECK_IDS = re.compile(r"^(health|inputs|rivers|check)\.(range|page)$")
+
+#: The check whose ``checks:`` entry sets the threshold sudden steps are looked for at.
+_STEP_CHECK = "health.step"
 
 #: The side a boundary file's variable names end with (``temp_south``).
 _SIDE_SUFFIX = re.compile(r"_(south|north|east|west)$")
 
 
-def _is_ph(name: str) -> bool:
+def is_ph(name: str) -> bool:
     """Return whether ``name`` is a pH variable (``pH``, ``MARBL_PH_3D``, ...)."""
     return "_PH_" in name or name.upper().split("_")[0] == "PH"
 
@@ -144,6 +160,17 @@ class Rule(BaseModel):
     def _bounded(self) -> Rule:
         if self.below is None and self.above is None:
             raise ValueError("a rule needs below: or above: (or both)")
+        for key in ("below", "above"):
+            value = getattr(self, key)
+            if value is not None and not math.isfinite(value):
+                raise ValueError(
+                    f"a rule's {key}: must be a finite number, got {value}"
+                )
+        if not math.isfinite(self.share_pct) or self.share_pct > 100:
+            raise ValueError(
+                f"a rule's share_pct: is a percentage of cells (0 to 100), got "
+                f"{self.share_pct}"
+            )
         if self.below is not None and self.above is not None:
             if self.below > self.above:
                 raise ValueError(
@@ -158,6 +185,13 @@ class Rule(BaseModel):
             -math.inf if self.below is None else self.below,
             math.inf if self.above is None else self.above,
         )
+
+    def counted(self) -> dict[str, Any]:
+        """Return what a cell count depends on: the bounds and ``where``, not the rest.
+
+        ``share_pct`` and the basis only judge counts already made.
+        """
+        return self.model_dump(mode="json", include={"below", "above", "where"})
 
     def outside(self, x: Any) -> Any:
         """Return whether ``x`` (a number or an array) breaks the rule; NaN never does."""
@@ -181,6 +215,67 @@ class Rule(BaseModel):
         if self.share_pct:
             text += f" in more than {self.share_pct:g}% of cells"
         return text
+
+
+def count_cells(
+    rules: list[tuple[str, Rule]], x: Any, fin: Any, h: Any = None
+) -> tuple[Any, int]:
+    """Count one block of a field against ``rules``: ``(counts, n_bad)``.
+
+    ``x`` is the block, ``fin`` its finite ocean cells (a boolean array of ``x``'s
+    shape), ``h`` the bottom depth on the same horizontal points (broadcast against
+    ``x``; ``None`` when unknown). ``counts`` has a row ``[n_out, n_in]`` per rule: the
+    cells it counts (``fin``, or those its ``where`` keeps) and how many of those are
+    outside it; a rule with a ``where`` and no ``h`` counts ``[0, 0]``. ``n_bad`` is
+    the cells outside any ``report`` or ``stop`` rule, within that rule's ``where``. At
+    most three block-sized masks are live at a time.
+    """
+    counts = np.zeros((len(rules), 2), dtype=np.int64)
+    bad = None
+    n_fin = None
+    for i, (level, rule) in enumerate(rules):
+        if rule.where is None:
+            inside = fin
+            if n_fin is None:
+                n_fin = int(np.count_nonzero(fin))
+            n_in = n_fin
+        elif h is None:
+            continue
+        else:
+            inside = fin & rule.where.mask(h)
+            n_in = int(np.count_nonzero(inside))
+        out = inside & rule.outside(x)
+        counts[i] = (int(np.count_nonzero(out)), n_in)
+        if level in ("report", "stop"):
+            bad = out if bad is None else bad | out
+        del inside, out
+    return counts, 0 if bad is None else int(np.count_nonzero(bad))
+
+
+@dataclass(frozen=True)
+class RangeVerdict:
+    """How a :class:`Limit`'s range rules judge a variable's steps (:meth:`Limit.evaluate`).
+
+    ``level`` is the most severe level with an applying rule (``pass`` if none);
+    ``rule`` the deciding rule (of that level, the one with the highest worst share;
+    ``None`` for a pass), ``share`` its worst share (percent of the cells it counts),
+    ``step`` the position of that step, ``latest`` its share at the last step, and
+    ``n_out``/``n_in`` its counts at the worst step.
+    """
+
+    level: str = "pass"
+    rule: Rule | None = None
+    share: float = 0.0
+    step: int = 0
+    latest: float = 0.0
+    n_out: int = 0
+    n_in: int = 0
+
+    @property
+    def negative(self) -> bool:
+        """Whether the deciding rule is "not below zero" alone: a negative value."""
+        r = self.rule
+        return r is not None and r.below == 0 and r.above is None and r.where is None
 
 
 def _rules(value: Any) -> Any:
@@ -219,6 +314,41 @@ class Limit(BaseModel):
         """
         return self.report[0].bounds() if self.report else (-math.inf, math.inf)
 
+    def evaluate(self, counts: Any) -> RangeVerdict:
+        """Return how the rules judge a variable from its per-step cell counts.
+
+        ``counts`` is ``(steps, rules, 2)``: :func:`count_cells`' ``[n_out, n_in]`` per
+        rule (in :meth:`rules` order) at each step. A rule's share at a step is ``100 *
+        n_out / n_in`` (0 when it counts no cell); it *applies* when its worst share is
+        more than its ``share_pct``. See :class:`RangeVerdict`.
+        """
+        rules = self.rules()
+        counts = np.asarray(counts, dtype=float).reshape(-1, len(rules), 2)
+        if not len(counts):
+            return RangeVerdict()
+        n_out, n_in = counts[..., 0], counts[..., 1]
+        share = np.divide(100.0 * n_out, n_in, out=np.zeros_like(n_out), where=n_in > 0)
+        best: tuple[int, float] | None = None
+        verdict = RangeVerdict()
+        for i, (level, rule) in enumerate(rules):
+            k = int(np.argmax(share[:, i]))
+            worst = float(share[k, i])
+            if not worst > rule.share_pct:
+                continue
+            rank = _RULE_LEVELS.index(level)
+            if best is None or (rank, worst) > best:
+                best = (rank, worst)
+                verdict = RangeVerdict(
+                    level=level,
+                    rule=rule,
+                    share=worst,
+                    step=k,
+                    latest=float(share[-1, i]),
+                    n_out=int(n_out[k, i]),
+                    n_in=int(n_in[k, i]),
+                )
+        return verdict
+
     def level(self, value: float) -> str:
         """Return the level of one number: the most severe level whose rule it breaks.
 
@@ -256,6 +386,31 @@ class Limits(BaseModel):
     _origin: dict[tuple[str, str], str] = PrivateAttr(default_factory=dict)
     #: what :meth:`info` reports
     _files: dict[str, Any] = PrivateAttr(default_factory=dict)
+    #: ``(section, name)`` of every entry a lookup has returned (see :meth:`unused`)
+    _used: set[tuple[str, str]] = PrivateAttr(default_factory=set)
+
+    @model_validator(mode="after")
+    def _names_that_can_match(self) -> Limits:
+        for name in self.ranges:
+            if _SIDE_SUFFIX.search(name):
+                raise ValueError(
+                    f"ranges: {name}: a boundary side is dropped before a variable is "
+                    f"looked up, so this entry would never be used -- name it "
+                    f"{_SIDE_SUFFIX.sub('', name)!r}"
+                )
+        for name in self.checks:
+            if _NOT_CHECK_IDS.match(name):
+                raise ValueError(
+                    f"checks: {name}: this check is judged by its ranges: or rivers: "
+                    "entries (or is the run's own record), not by a checks: entry"
+                )
+        step = self.checks.get(_STEP_CHECK)
+        if step is not None and not any(r.above is not None for _, r in step.rules()):
+            raise ValueError(
+                f"checks: {_STEP_CHECK}: needs a rule with above: -- how many times "
+                "the median rate of change a sudden step is looked for at"
+            )
+        return self
 
     @model_validator(mode="after")
     def _one_number_per_rule(self) -> Limits:
@@ -279,8 +434,9 @@ class Limits(BaseModel):
         variable, else ``*``.
         """
         base = _SIDE_SUFFIX.sub("", variable)
-        for name in (base, "pH" if _is_ph(base) else None, "*"):
+        for name in (base, "pH" if is_ph(base) else None, "*"):
             if name is not None and name in self.ranges:
+                self._used.add(("ranges", name))
                 return name, self.ranges[name]
         raise KeyError(f"limits: ranges: has no entry for {variable!r} and no '*'")
 
@@ -288,12 +444,28 @@ class Limits(BaseModel):
         """Return ``(entry name, Limit)`` of a river tracer: its own entry, else ``*``."""
         for name in (tracer, "*"):
             if name in self.rivers:
+                self._used.add(("rivers", name))
                 return name, self.rivers[name]
         raise KeyError(f"limits: rivers: has no entry for {tracer!r} and no '*'")
 
     def check_for(self, id: str) -> Limit | None:
         """Return the ``checks`` entry of a check ``id``, or ``None``."""
+        if id in self.checks:
+            self._used.add(("checks", id))
         return self.checks.get(id)
+
+    def unused(self) -> list[str]:
+        """Return the site file's entries no lookup has used, as ``section: name``.
+
+        A misspelled variable or check id in a site file is not an error when it loads
+        (any name may be a project's own); after a run, this names the entries that
+        judged nothing, so a rule that never applied does not go unnoticed.
+        """
+        return [
+            f"{section}: {name}"
+            for (section, name) in self._origin
+            if (section, name) not in self._used
+        ]
 
     # -- what judged a record
 
@@ -308,16 +480,17 @@ class Limits(BaseModel):
         }
 
     def fingerprint(self, section: str, names: list[str]) -> str:
-        """Return a hash of the entries ``names`` resolve to, for a cache key.
+        """Return a hash of the rules ``names`` resolve to, for a cache key.
 
-        A scan's counts depend on the rules it counted against; a change to any of them
-        must miss the cache.
+        A scan's counts depend on the rules it counted against (their levels, bounds
+        and ``where``); a change to any of them must miss the cache. A rule's
+        ``share_pct`` and an entry's basis only judge the counts, and are left out.
         """
         look = {"ranges": self.range_for, "rivers": self.river_for}[section]
         payload = {}
         for name in sorted(set(names)):
-            key, limit = look(name)
-            payload[name] = [key, limit.model_dump(mode="json")]
+            _, limit = look(name)
+            payload[name] = [[level, r.counted()] for level, r in limit.rules()]
         text = json.dumps(payload, sort_keys=True)
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -326,7 +499,7 @@ class Limits(BaseModel):
         return dict(self._files)
 
     def to_yaml(self) -> str:
-        """Return the limits in force as YAML, each entry with its origin noted."""
+        """Return the limits in force as YAML, under a line naming the site file."""
         import yaml
 
         data = self.model_dump(mode="json", exclude_defaults=True)
@@ -350,6 +523,13 @@ def _read(path: Path) -> Limits:
         return Limits.model_validate(raw)
     except ValueError as exc:
         raise ValueError(f"limits: {path}: {exc}") from exc
+
+
+def resolve(limits: Limits | str | Path | None) -> Limits:
+    """Return ``limits`` as :class:`Limits`: given, loaded from a path, or the defaults."""
+    if isinstance(limits, Limits):
+        return limits
+    return load(limits)
 
 
 def load(path: str | Path | None = None) -> Limits:

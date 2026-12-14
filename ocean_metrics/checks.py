@@ -170,9 +170,13 @@ def judge(record: CheckRecord, limits: Limits | None = None) -> CheckRecord:
     A record whose ``id`` has an entry in the limits' ``checks`` section, and whose
     value is a number, gets that entry's level for it and the entry as its ``limit``,
     whatever level it came with: the limits file is where a level is decided, so
-    changing it changes the verdict. Any other record keeps its own level; one with
-    none cannot be judged, and is ``unevaluated``.
+    changing it changes the verdict. The exception is an ``unevaluated`` record: its
+    check said it could not judge, and a number beside that is never made a pass. Any
+    other record keeps its own level; one with none cannot be judged, and is
+    ``unevaluated``.
     """
+    if record.level == UNEVALUATED:
+        return record
     entry = limits.check_for(record.id) if limits is not None else None
     if entry is not None and record.value is not None:
         return record.model_copy(

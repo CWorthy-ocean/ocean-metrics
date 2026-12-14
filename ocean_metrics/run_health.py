@@ -89,7 +89,7 @@ import pandas as pd
 
 from ocean_metrics.checks import UNEVALUATED, CheckRecord, judge
 from ocean_metrics.config import HEALTH_DRAWS
-from ocean_metrics.limits import Limits, Rule, load
+from ocean_metrics.limits import Limits, Rule, count_cells, is_ph, resolve
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.units import display
 
@@ -251,9 +251,6 @@ _SEVERITY = (
     "step",
     "repeat",
 )
-
-#: The levels a rule gives, as a rank: the most severe applying one is a variable's level.
-_LEVEL_RANK = {"info": 0, "report": 1, "stop": 2}
 
 #: Panels a series figure holds before it continues on the next (five rows of three),
 #: and the height of one row (inches): together they keep the figure within
@@ -669,11 +666,6 @@ def _step_key(
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def _is_ph(name: str) -> bool:
-    """Return whether ``name`` is a pH variable (``pH``, ``MARBL_PH_3D``, ...)."""
-    return "_PH_" in name or name.upper().split("_")[0] == "PH"
-
-
 def _layer_bad(x, h):
     """Return the boolean of the boundary-layer depths ``x`` outside 0 to ``h``.
 
@@ -753,7 +745,7 @@ def _units(run: _Run) -> list[tuple[str, ...]]:
             run.kinds[name] == "rho3"
             and run.kinds.get(alt) == "rho3"
             and alt not in taken
-            and not _is_ph(name)
+            and not is_ph(name)
         ):
             unit = (name, alt)
         else:
@@ -800,36 +792,6 @@ def _read(run: _Run, step, name: str, levels: slice | None) -> np.ndarray:
     return np.asarray(data)
 
 
-def _count_rules(
-    x: np.ndarray,
-    fin: np.ndarray,
-    n_fin: int,
-    h: np.ndarray | None,
-    rules: list[tuple[str, Rule]],
-) -> tuple[np.ndarray, int]:
-    """Return ``(counts, n_bad)`` of one block against ``rules``.
-
-    ``counts`` has a row ``[n_out, n_in]`` per rule: the finite ocean cells the rule
-    covers (``n_fin`` of them, or those where its ``where`` holds, by the bottom depth
-    ``h``) and how many of those are outside it. ``n_bad`` is the cells that break any
-    report rule, within its ``where``. One block-sized mask is live at a time (two for
-    the union).
-    """
-    counts = np.zeros((len(rules), 2), dtype=np.int64)
-    bad = None
-    for i, (level, rule) in enumerate(rules):
-        inside = fin if rule.where is None else fin & rule.where.mask(h)
-        out = inside & rule.outside(x)
-        counts[i] = (
-            np.count_nonzero(out),
-            n_fin if rule.where is None else np.count_nonzero(inside),
-        )
-        if level == "report":
-            bad = out if bad is None else bad | out
-        del inside, out
-    return counts, 0 if bad is None else int(np.count_nonzero(bad))
-
-
 def _block_stats(
     name: str,
     x: np.ndarray,
@@ -845,7 +807,8 @@ def _block_stats(
     its points, ``h`` the bottom depth on them (``None`` where no rule needs it);
     ``geometry`` is the block's ``(volume, deep volume)`` for a 3-D rho variable,
     whose volume integrals are then kept too. ``rules`` are the variable's
-    ``(level, rule)`` pairs, counted into ``"rules"`` (:func:`_count_rules`).
+    ``(level, rule)`` pairs, counted into ``"rules"``
+    (:func:`ocean_metrics.limits.count_cells`).
     Minimum and maximum carry their index in the whole variable.
     """
     fin = np.isfinite(x)
@@ -860,7 +823,7 @@ def _block_stats(
             int(np.count_nonzero(fin & _layer_bad(x, h))),
         )
     else:
-        counts, n_bad = _count_rules(x, fin, n_fin, h, rules)
+        counts, n_bad = count_cells(rules, x, fin, h)
     p: dict[str, Any] = {
         "n_fin": n_fin,
         "n_nan": n_nan,
@@ -1175,21 +1138,28 @@ def health(
         Keep each step's table in the ``health`` cache and reuse it (default). ``False``
         recomputes every step and stores nothing; so does a disabled cache.
     limits
-        The :class:`~ocean_metrics.limits.Limits` that judge the run: the ``ranges``
-        every variable is counted against, and the ``checks`` levels of the records.
-        ``None`` is the shipped defaults (:func:`ocean_metrics.limits.load`). A cached
-        step is only reused for the rules it was counted against.
+        The :class:`~ocean_metrics.limits.Limits` that judge the run (or a limits file's
+        path): the ``ranges`` every variable is counted against, and the ``checks``
+        levels of the records. ``None`` is the shipped defaults
+        (:func:`ocean_metrics.limits.load`). A cached restart is reused only for the
+        rules it was counted against (their bounds and ``where``, for every variable:
+        a restart is cached whole), and for the bottom depth when a rule has a
+        ``where``.
     """
     from ocean_metrics import cache as _cache
     from ocean_metrics import catalog, sources
 
-    if limits is None:
-        limits = load()
+    limits = resolve(limits)
     ref = sources.resolve(source)
     ds = sources.read(source)
     run = _open_run(ds, ref.metadata)
     run.rules = {name: _rules_of(limits, name) for name in run.standard}
     rules_key = limits.fingerprint("ranges", list(run.standard))
+    if any(r.where is not None for rules in run.rules.values() for _, r in rules):
+        # a where: rule's counts depend on the bottom depth too, which the catalog's
+        # fingerprint does not see (a grid file corrected in place)
+        bottom = hashlib.sha256(np.ascontiguousarray(run.h).tobytes()).hexdigest()
+        rules_key = f"{rules_key}:{bottom[:16]}"
     scan = None  # reopened in blocks only once a step is not in the cache
     times = run.ds.indexes[run.tdim]
     chosen = _positions(times, time)
@@ -1312,7 +1282,7 @@ class RunHealth:
     ) -> None:
         self.source = source
         self.steps = steps
-        self.limits = limits if limits is not None else load()
+        self.limits = resolve(limits)
         self.joins = sorted(pd.Timestamp(j) for j in (joins or ()))
         self.test_mode = test_mode
         self._adjacent = adjacent  # per neighboring pair of steps; None = all adjacent
@@ -1346,7 +1316,7 @@ class RunHealth:
         return [
             v
             for v in dict.fromkeys(rows["variable"])
-            if v not in ("temp", "salt") and not _is_ph(v)
+            if v not in ("temp", "salt") and not is_ph(v)
         ]
 
     def _derived(self) -> list[str]:
@@ -1682,30 +1652,18 @@ class RunHealth:
                     "cells where a boundary-layer depth is outside 0 to the local depth"
                 )
             out["level"] = layer.level(out["worst_pct"])
-        best: tuple[int, float] | None = None
-        for i, (level, rule) in enumerate(rules):
-            n_out = np.array([c[i][0] if c else 0 for c in counts], dtype=float)
-            n_in = np.array([c[i][1] if c else 0 for c in counts], dtype=float)
-            share = np.divide(
-                100.0 * n_out, n_in, out=np.zeros_like(n_out), where=n_in > 0
-            )
-            k = int(np.argmax(share))
-            if not share[k] > rule.share_pct:
-                continue
-            rank = _LEVEL_RANK[level]
-            if best is None or (rank, share[k]) > best:
-                best = (rank, float(share[k]))
+        if rules:
+            v = limit.evaluate([c if c else [[0, 0]] * len(rules) for c in counts])
+            if v.level != "pass":
                 out.update(
-                    level=level,
-                    rule=rule,
-                    worst_pct=float(share[k]),
-                    time=g["time"].iloc[k],
-                    latest_pct=float(share[-1]),
-                    n_out=int(n_out[k]),
-                    n_in=int(n_in[k]),
-                    kind="negative"
-                    if rule.below == 0 and rule.above is None and rule.where is None
-                    else "out_of_bounds",
+                    level=v.level,
+                    rule=v.rule,
+                    worst_pct=v.share,
+                    time=g["time"].iloc[v.step],
+                    latest_pct=v.latest,
+                    n_out=v.n_out,
+                    n_in=v.n_in,
+                    kind="negative" if v.negative else "out_of_bounds",
                 )
         self._range_cache[variable] = out
         return out
@@ -2209,7 +2167,7 @@ class RunHealth:
                 sum(
                     1
                     for v in table["variable"]
-                    if v not in _NOT_CONCENTRATION and not _is_ph(v)
+                    if v not in _NOT_CONCENTRATION and not is_ph(v)
                 )
             )
             items = [sticky(f"{p['variable']} {_pct(p['worst_pct'])}%") for p in neg]

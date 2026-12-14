@@ -335,19 +335,32 @@ def test_a_site_profile_moves_the_counts_but_not_the_shipped_table(
     assert RIVER_BOUNDS["salt"] == (0.0, 1.0)  # the shipped defaults, not the site's
 
 
-def test_river_bounds_mirror_the_shipped_limits():
-    shipped = limits.load()
-    expected = {}
-    for name, limit in shipped.rivers.items():
-        (rule,) = limit.report
-        expected[name] = (
-            float("-inf") if rule.below is None else rule.below,
-            float("inf") if rule.above is None else rule.above,
-        )
-    default = expected.pop("*")
-    assert RIVER_BOUNDS == expected
-    assert river_inputs._DEFAULT_BOUND == default == (0.0, float("inf"))
-    assert RIVER_BOUNDS["DOC"] == (0.0, 2000.0) and RIVER_BOUNDS["temp"] == (-2.5, 40.0)
+def test_river_bounds_are_the_old_table_read_from_the_shipped_limits():
+    # the module constant it replaced, verbatim: the shipped defaults reproduce it
+    inf = float("inf")
+    old = {
+        "temp": (-2.5, 40.0),
+        "salt": (0.0, 1.0),
+        "NO3": (0.0, 500.0),
+        "NH4": (0.0, 500.0),
+        "PO4": (0.0, 50.0),
+        "SiO3": (0.0, 1000.0),
+        "Fe": (0.0, 100.0),
+        "Lig": (0.0, 100.0),
+        "O2": (0.0, 600.0),
+        "ALK": (0.0, 6000.0),
+        "ALK_ALT_CO2": (0.0, 6000.0),
+        "DIC": (0.0, 6000.0),
+        "DIC_ALT_CO2": (0.0, 6000.0),
+        "DOC": (0.0, 2000.0),
+        "DOCr": (0.0, 2000.0),
+        "DON": (0.0, 200.0),
+        "DONr": (0.0, 200.0),
+        "DOP": (0.0, 20.0),
+        "DOPr": (0.0, 20.0),
+    }
+    assert RIVER_BOUNDS == old
+    assert limits.load().rivers["*"].report_bounds() == (0.0, inf)
 
 
 def test_planted_values_are_problems(inputs):

@@ -53,8 +53,10 @@ The verdict is the worst level of all records, in the order `pass`, `info`, `rep
 `unevaluated`, `stop`. A check that could not say anything is never a pass, and never
 stops a run by itself.
 
-Which level a finding gets is decided by the [limits](#limits), never by the code.
-The shipped defaults give:
+Which level a finding gets is decided by the [limits](#limits), not by the code. (A few
+detection details stay in the code: a sudden step must also change a series by 0.1%,
+and a boundary-layer depth is bounded by the local depth of the water.) The shipped
+defaults give:
 
 - **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
 - **`info`:** an input field that is constant at every cell and step.
@@ -130,8 +132,9 @@ def hotspots(log: str, band: int = 10) -> list[CheckRecord]:
 Give each record the `id` of your check, what it read as `source`, and the number it
 measured as `value`, and leave its level to the limits (step 2). Return one record per
 thing measured, including the ones that will pass. A value that is NaN is never a pass:
-the record becomes `unevaluated`. A function may set `level=` itself for a finding with
-no number; a limits entry for its `id` still overrides it.
+the record becomes `unevaluated` (unless the function said `stop`, which stands). A
+function may set `level=` itself; a limits entry for its `id` overrides that whenever the
+record has a number, but never makes an `unevaluated` record anything else.
 
 **2. Add its limit** to your site's limits file, under `checks:` and the record's `id`:
 
@@ -143,8 +146,10 @@ checks:
     basis: "D35: a CFL hotspot near an open boundary grows into a blow-up."
 ```
 
-A record with no level and no limit is `unevaluated`, so a check never passes by
-default.
+The entry's name must be the record's `id` exactly. A `checks:` rule judges the one
+number with `below:` and `above:` (both strict: `above: 0` means more than 0); `where:`
+and `share_pct:` are for `ranges:`. A record with no level and no limit is
+`unevaluated`, so a check never passes by default.
 
 **3. Make the module importable.** Install your project's checks into the environment,
 or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or the
@@ -243,7 +248,18 @@ A run copies the limits in force into its report folder as `limits.yaml`, and
 `manifest.json` and `checks.json` record the site file and the sha256 of it and of the
 shipped defaults, so a verdict can always be traced to the numbers that gave it.
 
-**Changing a limit rescans what it counts.** The scans' cached counts are keyed by the
-rules they counted against, so a changed `ranges:` rule recounts the steps it covers on
-the next run, and a changed `checks:` rule only rejudges. That is the way back after a
-`stop`: change the limit (with its basis), and run the check again.
+**Changing a limit.** The scans' cached counts are keyed by the rules they counted
+against: a range rule's bounds and `where` (and the bottom depth, for a rule with a
+`where`). A change to those recounts on the next run: for model output every variable of
+every restart scanned, since a restart is cached whole, so on a large run it costs the
+first scan's time again; for input files only the variables it covers. A changed
+`share_pct`, basis or `checks:` entry only rejudges the counts already made. That is the
+way back after a `stop`: change the limit (with its basis), and run the check again.
+
+**Mistakes in a site file.** A rule with a bound that is not a finite number, a
+`share_pct` outside 0 to 100, a `ranges:` entry named with a boundary side (`temp_south`:
+the side is dropped before a lookup, so name it `temp`), a `checks:` entry for a check
+judged by its ranges (`health.range`), and a `health.step` entry with no `above:` are
+refused when the file loads. A name that nothing in the run looks up (a misspelled
+variable or check id) cannot be told from a project's own, so a run warns, in its log,
+about every entry of the site file that judged nothing.

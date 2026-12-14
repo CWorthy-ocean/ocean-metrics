@@ -653,3 +653,23 @@ def test_a_bad_limits_file_stops_the_run_before_it_draws(tmp_path, hook):
 def test_a_blank_limits_key_is_a_schema_error():
     with pytest.raises(ValueError, match="limits"):
         _suite({"check": {"call": "a:b"}}, limits=" ")
+
+
+def test_a_site_entry_that_judged_nothing_is_named_in_a_warning(tmp_path, hook):
+    module = hook(MEASURE_HOOK)
+    _limits_file(
+        tmp_path,
+        """
+        checks:
+          project.cfl_hotspots: {report: {above: 0}, basis: used}
+          project.cfl_hotspot: {report: {above: 0}, basis: misspelled}
+        ranges:
+          tmep: {stop: {below: -2.0}, basis: misspelled}
+        """,
+    )
+    page = {"title": "CFL", "check": {"call": f"{module}:cfl"}}
+    with pytest.warns(UserWarning, match="judged nothing") as caught:
+        _run(tmp_path, [page], limits="site-limits.yaml")
+    (message,) = [str(w.message) for w in caught if "judged nothing" in str(w.message)]
+    assert "checks: project.cfl_hotspot" in message and "ranges: tmep" in message
+    assert "project.cfl_hotspots," not in message

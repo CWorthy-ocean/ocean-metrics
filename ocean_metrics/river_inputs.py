@@ -55,16 +55,16 @@ from typing import Any
 
 import numpy as np
 
-from ocean_metrics.checks import CheckRecord, judge
+from ocean_metrics.checks import LEVELS, CheckRecord, judge
 from ocean_metrics.config import RIVER_DRAWS
-from ocean_metrics.limits import Limits, load
+from ocean_metrics.limits import Limits, load, resolve
 from ocean_metrics.plot._geo_labels import format_lat, format_lon
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.units import display
 
 __all__ = [
     "MAIN_TRACERS",
-    "RIVER_BOUNDS",
+    "RIVER_BOUNDS",  # noqa: F822 -- built on first use by __getattr__
     "RIVER_DRAWS",
     "SAMPLE_TRACERS",
     "SLAB_ELEMENTS",
@@ -74,25 +74,24 @@ __all__ = [
 ]
 
 
-_DEFAULTS = load()
+def __getattr__(name: str) -> Any:
+    """Build :data:`RIVER_BOUNDS` from the shipped limits when it is first asked for.
 
-#: ``(lower, upper)`` of the first report rule of each tracer's entry in the ``rivers:``
-#: section of the *shipped* ``limits.yaml`` (``-inf``/``inf``: no bound on that side),
-#: in the units the file states (``tracer_unit``). It mirrors that file and is for
-#: reading: a run judges by the limits it is given (:func:`rivers`' ``limits``), which a
-#: site profile may change, never by this table. A tracer with no entry has
-#: :data:`_DEFAULT_BOUND`.
-RIVER_BOUNDS: dict[str, tuple[float, float]] = {
-    name: limit.report_bounds()
-    for name, limit in _DEFAULTS.rivers.items()
-    if name != "*"
-}
+    ``RIVER_BOUNDS``: ``(lower, upper)`` of the first report rule of each tracer's entry
+    in the ``rivers:`` section of the *shipped* ``limits.yaml`` (``-inf``/``inf``: no
+    bound on that side), in the units the file states (``tracer_unit``). It mirrors that
+    file and is for reading: a run judges by the limits it is given (:func:`rivers`'
+    ``limits``), which a site profile may change, never by this table. Built on first
+    use, so importing the package reads no file.
+    """
+    if name == "RIVER_BOUNDS":
+        return {
+            tracer: limit.report_bounds()
+            for tracer, limit in load().rivers.items()
+            if tracer != "*"
+        }
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-#: The report bound of the shipped ``*`` entry: any tracer not in :data:`RIVER_BOUNDS`.
-_DEFAULT_BOUND = _DEFAULTS.rivers["*"].report_bounds()
-
-#: The levels of a range limit, least severe first.
-_LEVELS = ("pass", "info", "report", "stop")
 
 #: The check record (:meth:`RiverInputs.checks`) each kind of problem is.
 _CHECK_OF_KIND = {
@@ -370,7 +369,7 @@ class RiverInputs:
         import xarray as xr
 
         self.source = source
-        self.limits = limits if limits is not None else load()
+        self.limits = resolve(limits)
         self._ds = ds
         for need in ("river_volume", "river_tracer", "river_index", "river_fraction"):
             if need not in ds.variables:
@@ -441,7 +440,7 @@ class RiverInputs:
         lo = float(lows.min()) if lows.size else math.nan
         hi = float(highs.max()) if highs.size else math.nan
         levels = [limit.level(x) for x in (lo, hi) if not math.isnan(x)]
-        return max(levels, key=_LEVELS.index, default="pass"), lo, hi
+        return max(levels, key=LEVELS.index, default="pass"), lo, hi
 
     def _slab_steps(self, per_step: int) -> int:
         return max(1, SLAB_ELEMENTS // max(per_step, 1))
