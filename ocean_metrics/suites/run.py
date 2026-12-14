@@ -290,8 +290,9 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
             ready, entry["ref"], grid=entry.get("grid"), min_age=min_age, **kwargs
         )
         # ``label:`` is how figures name this source (entry metadata, read by
-        # ``ocean_metrics.catalog.source_label``); left out when the suite has none
-        meta = {"label": entry["label"]} if entry.get("label") else {}
+        # ``ocean_metrics.catalog.source_label``) and ``reference_date:`` the epoch of
+        # its time axis; each left out when the suite has none
+        meta = {k: entry[k] for k in ("label", "reference_date") if entry.get(k)}
         add_source(cat, entry["name"], ref, **meta)
         rebuilt.append(entry["name"])
         note = f" ({len(replaced)} replaced by a later segment)" if replaced else ""

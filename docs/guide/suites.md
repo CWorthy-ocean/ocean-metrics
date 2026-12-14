@@ -227,6 +227,7 @@ refresh:
       ref: refs/my_run.parquet
       keep: latest-per-file                # restarts: each file's newest record
       subchunk: {s_rho: 1, s_w: 1, eta_rho: 74}   # smaller stored chunks: depth matching reads less
+      reference_date: 2000-01-01           # only for files whose ocean_time names no epoch
   forcing:                                 # roms-tools input files
     - {name: bry, kind: boundary, files: input/*_boundary-physics_*.nc, grid: input/grid.nc}
     - {name: sfc, kind: surface, files: input/*_surface-physics_*.nc, grid: input/grid.nc}
