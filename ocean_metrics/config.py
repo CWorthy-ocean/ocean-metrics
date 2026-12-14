@@ -388,7 +388,7 @@ class PageConfig(BaseModel):
     (:class:`ocean_metrics.checks.CheckRecord`), which the page draws as a table. Its
     module must be importable: installed, or its folder on ``sys.path``. ``args`` takes
     ``{placeholders}`` from ``defaults:`` and ``for_each``. It takes ``for_each:`` and
-    ``caption:``, but not ``then:``, ``contours:`` or ``draw:``.
+    ``caption:``, but not ``then:``, ``contours:``, ``draw:`` or ``plot:``.
 
     ``inputs`` draws the per-variable integrity table of
     :func:`ocean_metrics.input_integrity.input_health` over input files: a mapping with
@@ -579,6 +579,11 @@ class PageConfig(BaseModel):
             raise ValueError(
                 f"page {self.title!r}: check: args: must be a mapping of keyword "
                 f"arguments, got {args!r}"
+            )
+        if self.plot:
+            raise ValueError(
+                f"page {self.title!r}: a check: page draws its records as a table -- it "
+                "takes no plot:"
             )
         return self
 

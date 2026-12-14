@@ -111,10 +111,19 @@ def test_a_badly_written_check_page_is_a_schema_error(check, match):
         _suite({"check": check})
 
 
-def test_a_check_page_takes_no_then_contours_or_draw():
-    for extra in ({"then": ["extremum"]}, {"contours": True}, {"draw": "plot"}):
-        with pytest.raises(ValueError):
-            _suite({"check": {"call": "a:b"}, **extra})
+@pytest.mark.parametrize(
+    ("extra", "match"),
+    [
+        ({"then": ["extremum"]}, "then: is only supported on field"),
+        ({"contours": True}, "contours: is only supported on field"),
+        ({"draw": "plot"}, "draw: is only supported on compare"),
+        ({"plot": {"robust": True}}, "takes no plot"),
+    ],
+)
+def test_a_check_page_takes_no_then_contours_draw_or_plot(extra, match):
+    _suite({"check": {"call": "a:b"}})  # the page itself is fine
+    with pytest.raises(ValueError, match=match):
+        _suite({"check": {"call": "a:b"}, **extra})
 
 
 def test_placeholders_in_call_and_args_are_filled_from_defaults():
@@ -273,6 +282,76 @@ def test_a_hook_that_judges_nothing_is_unevaluated(
     assert reason in record.message
 
 
+def test_a_hook_that_exits_cannot_end_the_program(tmp_path, hook):
+    module = hook("import sys\n\ndef f():\n    sys.exit(3)\n")
+    result = _run(tmp_path, [{"title": "H", "check": {"call": f"{module}:f"}}])
+    (record,) = result.checks
+    assert record.level == checks.UNEVALUATED and "sys.exit(3)" in record.message
+
+
+def test_a_hook_may_return_one_record(tmp_path, hook):
+    module = hook(
+        """
+        from ocean_metrics.checks import CheckRecord
+
+        def f():
+            return CheckRecord(id="p.one", source="s", quantity="q", value=9.0,
+                               level="stop", message="one")
+        """
+    )
+    result = _run(tmp_path, [{"title": "One", "check": {"call": f"{module}:f"}}])
+    assert [r.level for r in result.checks] == ["stop"]
+
+
+def test_each_run_uses_the_hook_as_it_is_on_disk_now(tmp_path, hook):
+    # a workflow runs a suite per check step in one process: an edited check, or the
+    # same module name in another project folder, must be what the next run calls
+    import hashlib
+
+    module = hook(
+        "def f():\n    return [{'id': 'p', 'source': 's', 'quantity': 'q',"
+        " 'level': 'pass', 'message': 'first'}]\n"
+    )
+    page = {"title": "H", "check": {"call": f"{module}:f"}}
+    assert _run(tmp_path, [page]).verdict == "pass"
+    path = tmp_path / "project_checks" / f"{module}.py"
+    # (a different size too: a .pyc is matched to its source by mtime and size)
+    path.write_text(
+        path.read_text().replace("'pass', 'message': 'first'", "'stop', 'message': 'x'")
+    )
+    second = _run(tmp_path, [page])
+    assert second.verdict == "stop"
+    (code,) = json.loads(second.checks_file.read_text())["hooks"]
+    assert code == {
+        "call": f"{module}:f",
+        "file": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
+def test_a_module_of_the_same_name_in_another_folder_is_not_reused(
+    tmp_path, monkeypatch
+):
+    name = f"om_hook_shadow_{tmp_path.name}".replace("-", "_")
+    for folder, level in (("a", "pass"), ("b", "stop")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / f"{name}.py").write_text(
+            f"def f():\n    return [{{'id': 'p', 'source': '{folder}', "
+            f"'quantity': 'q', 'level': '{level}', 'message': '{folder}'}}]\n"
+        )
+    page = {"title": "H", "check": {"call": f"{name}:f"}}
+    try:
+        with monkeypatch.context() as m:
+            m.syspath_prepend(str(tmp_path / "a"))
+            assert _run(tmp_path, [page]).checks[0].source == "a"
+        with monkeypatch.context() as m:
+            m.syspath_prepend(str(tmp_path / "b"))
+            result = _run(tmp_path, [page])
+        assert result.checks[0].source == "b" and result.verdict == "stop"
+    finally:
+        sys.modules.pop(name, None)
+
+
 def test_a_module_that_cannot_be_imported_says_where_to_put_it(tmp_path):
     result = _run(
         tmp_path, [{"title": "H", "check": {"call": "no_such_project.checks:f"}}]
@@ -327,7 +406,7 @@ def test_a_long_list_of_records_continues_on_more_pages():
         )
         for i in range(120)
     ]
-    figs = checks.figures(records, title="Many")
+    figs = P._records_figures(records, title="Many")
     assert len(figs) > 1
     assert [s for s, _ in figs][:2] == ["", "-2"]
     for _, fig in figs:

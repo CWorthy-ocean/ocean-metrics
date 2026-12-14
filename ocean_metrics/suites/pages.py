@@ -2788,21 +2788,64 @@ def _build_diagnostic(page: ExpandedPage, run_context: dict[str, Any] | None):
     return results
 
 
-def _load_call(call: str, *, title: str) -> Any:
-    """Import ``"package.module:function"`` and return the function.
+def _fresh_module(name: str) -> Any:
+    """Import module ``name`` as it is on disk and on ``sys.path`` now.
 
-    The module is imported with :func:`importlib.import_module` and the name looked up
-    on it (a dotted name walks attributes, ``module:Class.method``); nothing is
-    evaluated from text.
+    A process that runs several suites (a workflow calling ``run_suite`` for each check
+    step) must not judge with a module left in :data:`sys.modules` by an earlier run:
+    one edited since, or one of the same name from a folder that is no longer first on
+    the path. So the module is found again on the current path; if that is the file
+    already imported it is reloaded, otherwise the old one is dropped and the new one
+    imported. Its parent packages are imported as usual.
+    """
+    import sys
+    from importlib.machinery import PathFinder
+
+    parent = name.rpartition(".")[0]
+    path = importlib.import_module(parent).__path__ if parent else None
+    spec = PathFinder.find_spec(name, path)
+    cached = sys.modules.get(name)
+    if cached is not None and spec is not None:
+        if getattr(cached.__spec__, "origin", None) == spec.origin:
+            return importlib.reload(cached)
+        del sys.modules[name]
+    return importlib.import_module(name)
+
+
+def _code_identity(module: Any, call: str) -> dict[str, Any]:
+    """Return what judged: the call, the module's file and the sha256 of that file."""
+    import hashlib
+    from pathlib import Path
+
+    file = getattr(module, "__file__", None)
+    digest = None
+    if file and Path(file).is_file():
+        digest = hashlib.sha256(Path(file).read_bytes()).hexdigest()
+    return {"call": call, "file": file, "sha256": digest}
+
+
+def _load_call(
+    call: str, *, title: str, loaded: dict[str, Any] | None = None
+) -> tuple[Any, dict[str, Any]]:
+    """Import ``"package.module:function"``; return the function and its code identity.
+
+    The module is found and imported afresh once per run (:func:`_fresh_module`;
+    ``loaded`` memoizes it for the run's other pages) and the name looked up on it (a
+    dotted name walks attributes, ``module:Class.method``); nothing is evaluated from
+    text. The identity (:func:`_code_identity`) says which file judged.
     """
     module_name, _, name = call.partition(":")
+    loaded = loaded if loaded is not None else {}
     try:
-        target: Any = importlib.import_module(module_name)
+        if module_name not in loaded:
+            loaded[module_name] = _fresh_module(module_name)
+        target: Any = loaded[module_name]
     except ImportError as exc:
         raise ImportError(
             f"page {title!r}: check: cannot import {module_name!r} ({exc}) -- install "
             "the project's checks, or put the folder that holds them on sys.path"
         ) from exc
+    identity = _code_identity(target, call)
     for part in name.split("."):
         try:
             target = getattr(target, part)
@@ -2812,7 +2855,7 @@ def _load_call(call: str, *, title: str) -> Any:
             ) from exc
     if not callable(target):
         raise TypeError(f"page {title!r}: check: {call!r} is not a function")
-    return target
+    return target, identity
 
 
 def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
@@ -2826,6 +2869,8 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
     from ocean_metrics.checks import CheckRecord
 
     call = page.kwargs["call"]
+    if isinstance(returned, CheckRecord):  # one record, not a list of them
+        returned = [returned]
     if isinstance(returned, (str, bytes, Mapping)) or not isinstance(
         returned, Iterable
     ):
@@ -2863,14 +2908,87 @@ def _build_check(page: ExpandedPage, run_context: dict[str, Any] | None):
     imported, raises, or returns something that is not check records fails the page,
     and the runner records it as ``unevaluated``.
     """
-    from ocean_metrics import checks
-
-    fn = _load_call(page.kwargs["call"], title=page.title)
-    records = _check_records(fn(**page.kwargs["args"]), page)
     ctx = run_context if run_context is not None else {}
+    fn, identity = _load_call(
+        page.kwargs["call"], title=page.title, loaded=ctx.setdefault("modules", {})
+    )
+    ctx.setdefault("hooks", []).append(identity)
+    try:
+        returned = fn(**page.kwargs["args"])
+    except SystemExit as exc:  # a check must not end the program that runs the suite
+        raise RuntimeError(
+            f"page {page.title!r}: check: {page.kwargs['call']} called sys.exit"
+            f"({exc.code!r})"
+        ) from exc
+    records = _check_records(returned, page)
     ctx.setdefault("checks", {})[check_key(page)] = records
     page.results = [r.model_dump(mode="json") for r in records]
-    return checks.figures(records, title=page.title)
+    return _records_figures(records, title=page.title)
+
+
+def _records_figures(records: list[Any], *, title: str) -> list[tuple[str, Any]]:
+    """Draw check records as a table, worst first: ``(suffix, Figure)`` pairs.
+
+    One row per record (level, check, quantity, value, message), continued on further
+    Letter pages as needed: ``""`` then ``"-2"``, ... A report page in the style of the
+    run-health summary (its table layout, :mod:`ocean_metrics.run_health`); matplotlib
+    only, like the other report tables.
+    """
+    from matplotlib.figure import Figure
+
+    from ocean_metrics.checks import UNEVALUATED, VERDICT_ORDER
+    from ocean_metrics.plot._numbers import format_value
+    from ocean_metrics.plot.typography import PAGE_W
+    from ocean_metrics.run_health import (
+        _LETTER,
+        _SUMMARY_PT,
+        _TITLE_IN,
+        _draw_grid,
+        _draw_title,
+        _lay_out,
+    )
+
+    records = sorted(
+        records, key=lambda r: -VERDICT_ORDER.index(r.level or UNEVALUATED)
+    )
+    header = ("Level", "Check", "Quantity", "Value", "What was found")
+    rows = [
+        (
+            r.level or UNEVALUATED,
+            r.id,
+            r.quantity,
+            "" if r.value is None else format_value(r.value),
+            r.message,
+        )
+        for r in records
+    ]
+
+    def lay_out(chunk):
+        return _lay_out(
+            [header, *chunk], PAGE_W - 0.6, _SUMMARY_PT, fixed={1: 1.6}, flexible=4
+        )
+
+    # as many rows to a page as fit a Letter page under the title
+    room = _LETTER[1] - _TITLE_IN - 0.25
+    heights = lay_out(rows)[2]
+    pages, start, used = [], 0, heights[0]
+    for i, h in enumerate(heights[1:]):
+        if used + h > room and i > start:
+            pages.append(rows[start:i])
+            start, used = i, heights[0]
+        used += h
+    pages.append(rows[start:])
+    out = []
+    for k, chunk in enumerate(pages):
+        cells, widths, row_heights = lay_out(chunk)
+        height = _TITLE_IN + sum(row_heights) + 0.25
+        fig = Figure(figsize=(PAGE_W, height))
+        _draw_title(fig, title if k == 0 else f"{title} (continued)", False)
+        _draw_grid(
+            fig, 0.3, height - _TITLE_IN, widths, row_heights, cells, _SUMMARY_PT
+        )
+        out.append(("" if k == 0 else f"-{k + 1}", fig))
+    return out
 
 
 def build(

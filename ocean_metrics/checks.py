@@ -38,7 +38,6 @@ __all__ = [
     "CheckRecord",
     "builtin",
     "describe",
-    "figures",
     "judge",
     "verdict",
     "write",
@@ -320,69 +319,6 @@ def _writable(record: CheckRecord) -> CheckRecord:
     return record
 
 
-def figures(records: Iterable[CheckRecord], *, title: str) -> list[tuple[str, Any]]:
-    """Draw ``records`` as a table, worst first: ``(suffix, Figure)`` pairs.
-
-    One row per record (level, check, quantity, value, message), continued on further
-    Letter pages as needed: ``""`` then ``"-2"``, ... A report page, like the run-health
-    summary; matplotlib only.
-    """
-    from matplotlib.figure import Figure
-
-    from ocean_metrics.plot._numbers import format_value
-    from ocean_metrics.plot.typography import PAGE_W
-    from ocean_metrics.run_health import (
-        _LETTER,
-        _SUMMARY_PT,
-        _TITLE_IN,
-        _draw_grid,
-        _draw_title,
-        _lay_out,
-    )
-
-    records = sorted(
-        records, key=lambda r: -VERDICT_ORDER.index(r.level or UNEVALUATED)
-    )
-    header = ("Level", "Check", "Quantity", "Value", "What was found")
-    rows = [
-        (
-            r.level or UNEVALUATED,
-            r.id,
-            r.quantity,
-            "" if r.value is None else format_value(r.value),
-            r.message,
-        )
-        for r in records
-    ]
-
-    def lay_out(chunk):
-        return _lay_out(
-            [header, *chunk], PAGE_W - 0.6, _SUMMARY_PT, fixed={1: 1.6}, flexible=4
-        )
-
-    # as many rows to a page as fit a Letter page under the title
-    room = _LETTER[1] - _TITLE_IN - 0.25
-    heights = lay_out(rows)[2]
-    pages, start, used = [], 0, heights[0]
-    for i, h in enumerate(heights[1:]):
-        if used + h > room and i > start:
-            pages.append(rows[start:i])
-            start, used = i, heights[0]
-        used += h
-    pages.append(rows[start:])
-    out = []
-    for k, chunk in enumerate(pages):
-        cells, widths, row_heights = lay_out(chunk)
-        height = _TITLE_IN + sum(row_heights) + 0.25
-        fig = Figure(figsize=(PAGE_W, height))
-        _draw_title(fig, title if k == 0 else f"{title} (continued)", False)
-        _draw_grid(
-            fig, 0.3, height - _TITLE_IN, widths, row_heights, cells, _SUMMARY_PT
-        )
-        out.append(("" if k == 0 else f"-{k + 1}", fig))
-    return out
-
-
 def write(
     path: Path,
     records: Iterable[CheckRecord],
@@ -390,13 +326,15 @@ def write(
     verdict: str | None,
     limits: dict[str, Any] | None,
     modes: dict[str, Any] | None = None,
+    hooks: list[dict[str, Any]] | None = None,
     complete: bool = True,
 ) -> None:
     """Write ``checks.json``: the verdict, the count per level, and every record.
 
     Records are listed worst first, in the order they were made within a level.
     ``limits`` names the limits that judged them; ``modes`` the run's test modes
-    (``smoke``, ``only``, ...), so a test-mode verdict is never read as a real one.
+    (``smoke``, ``only``, ...), so a test-mode verdict is never read as a real one;
+    ``hooks`` the project checks that ran (their call, file and the file's sha256).
     ``complete=False`` marks a file written before the run finished: a run that dies
     leaves that, not the last run's verdict. A record that cannot be written as JSON
     (an object a check put in its ``where``) is written as an ``unevaluated`` record
@@ -416,6 +354,7 @@ def write(
         "counts": counts,
         "limits": limits,
         "modes": modes,
+        "hooks": hooks or [],
         "checks": [records[i].model_dump(mode="json") for i in order],
     }
     text = json.dumps(payload, indent=2, allow_nan=False)

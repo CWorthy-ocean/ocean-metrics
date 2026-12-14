@@ -1638,6 +1638,7 @@ def run_suite(
                     verdict=None,
                     limits=_LIMITS_INFO,
                     modes=modes or None,
+                    hooks=run_context.get("hooks"),
                     complete=False,
                 )
 
@@ -1821,6 +1822,7 @@ def run_suite(
             verdict=verdict,
             limits=_LIMITS_INFO,
             modes=modes or None,
+            hooks=run_context.get("hooks"),
         )
         finished["done"] = True
         for line in _check_lines(verdict, records):

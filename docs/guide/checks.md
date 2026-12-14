@@ -132,8 +132,9 @@ judged as `value`. Return one record per thing judged, including the ones that p
 A value that is NaN is never a pass: the record becomes `unevaluated`.
 
 **2. Make the module importable.** Install your project's checks into the environment,
-or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or C-Star's
-`check_paths`).
+or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or the
+workflow that runs the suite). Each run imports the module afresh, so an edited check is
+the one that runs, and `checks.json` records the file that judged and its sha256.
 
 **3. Add a page** to the suite:
 
@@ -149,15 +150,16 @@ pages:
 ```
 
 `call` names the function as `"package.module:function"`; it is imported, never
-evaluated from text. `args` are its keyword arguments, and take `{placeholders}` from
-`defaults:` and `for_each` like any page: `"{logs}"` alone keeps the default's own value
-(a list stays a list), and inside a longer string it is filled in. Write a literal brace
-as `{{`.
+evaluated from text. `args` are its keyword arguments, and all the function is given:
+anything it needs to know (a log, a folder, a source name, a threshold of its own) goes
+there. They take `{placeholders}` from `defaults:` and `for_each` like any page: `"{logs}"`
+alone keeps the default's own value (a list stays a list), and inside a longer string it
+is filled in. Write a literal brace as `{{`.
 
 The page draws the records as a table in the report, and they go into `checks.json`
 and the verdict. A function that cannot be imported, raises, or returns something that
 is not check records fails the page, and the run records it as `unevaluated`
-(`check.page`); so does a function that returns no records.
+(`check.page`); so does a function that returns no records, or calls `sys.exit`.
 
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
