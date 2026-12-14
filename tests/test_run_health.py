@@ -437,6 +437,17 @@ def test_each_step_is_cached_and_a_rewritten_restart_misses(
 PLANKTON = ("spC", "spChl", "diatC", "diatFe", "diazP", "zooC")
 
 
+def _rule_counts(variable, kind, n_bad, n_ocean) -> str:
+    """The ``rule_counts`` a scan writes under the default limits.
+
+    One report rule for most variables: ``[[n_out, n_in]]``; nothing for a derived row
+    or a boundary-layer depth.
+    """
+    if kind == "derived" or variable in run_health._LAYER_DEPTHS:
+        return ""
+    return json.dumps([[n_bad, n_ocean]])
+
+
 def _row(time, variable, kind="3d", **kw) -> dict:
     """One (time, variable) row of a steps table, as a scan would write it."""
     n_ocean = kw.pop("n_ocean", 1000)
@@ -461,6 +472,7 @@ def _row(time, variable, kind="3d", **kw) -> dict:
         total=value,
         sumsq=value**2,
         value=value,
+        rule_counts=_rule_counts(variable, kind, n_bad, n_ocean),
     )
     if kind != "derived" and n_nan != n_ocean:
         row.update(

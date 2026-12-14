@@ -1,0 +1,189 @@
+# The limits ocean-metrics ships: what its built-in checks judge by.
+#
+# A suite's `limits: <file>` names a site profile whose entries replace these, by
+# section and name; see "Limits" in docs/guide/checks.md and ocean_metrics/limits.py.
+# Every entry carries the basis for its numbers.
+
+# -- ranges: the values one ocean cell of model output or an input file may hold ------
+#
+# A cell outside a rule counts against it; the rule applies when more than share_pct of
+# the ocean cells are outside at some step. 0.1% keeps the few cells a model undershoots
+# by (a MARBL tracer just below zero) out of the report while any real problem is in it.
+ranges:
+  "*":
+    report: {below: 0.0, share_pct: 0.1}
+    basis: >-
+      Any variable with no entry of its own is a concentration or a flux, which cannot
+      be negative.
+  temp:
+    report: {below: -2.5, above: 36.0, share_pct: 0.1}
+    basis: >-
+      Seawater freezes near -1.9 degC; no open ocean is warmer than about 35 degC.
+  salt:
+    report: {below: 0.0, above: 42.0, share_pct: 0.1}
+    basis: Open-ocean salinity is 30-40 PSU; only enclosed seas pass 40.
+  sss:
+    report: {below: 0.0, above: 42.0, share_pct: 0.1}
+    basis: The salinity restoring field is a salinity (see salt).
+  u: &speed
+    report: {below: -3.0, above: 3.0, share_pct: 0.1}
+    basis: >-
+      Ocean currents rarely pass 2.5 m/s; faster than 3 m/s is a numerical problem.
+  v: *speed
+  ubar: *speed
+  vbar: *speed
+  zeta:
+    report: {below: -10.0, above: 10.0, share_pct: 0.1}
+    basis: >-
+      Tides and surges move the free surface a few meters; 10 m is a numerical problem.
+  pH:
+    report: {below: 6.5, above: 9.0, share_pct: 0.1}
+    basis: Seawater pH stays within about 7.3-8.5, even in a CDR plume.
+  Tair:
+    report: {below: -60.0, above: 60.0, share_pct: 0.1}
+    basis: Beyond the coldest and hottest air temperatures recorded (degC).
+  qair:
+    report: {below: 0.0, above: 0.05, share_pct: 0.1}
+    basis: Specific humidity of saturated tropical air is about 0.03 kg/kg.
+  swrad:
+    report: {below: 0.0, above: 1500.0, share_pct: 0.1}
+    basis: The solar constant is 1361 W/m2; the surface gets less.
+  lwrad:
+    report: {below: 0.0, above: 800.0, share_pct: 0.1}
+    basis: Downward longwave radiation stays under about 500 W/m2.
+  uwnd: &wind
+    report: {below: -50.0, above: 50.0, share_pct: 0.1}
+    basis: Faster than a strong hurricane's surface wind (m/s).
+  vwnd: *wind
+  xco2: &co2
+    report: {below: 150.0, above: 1000.0, share_pct: 0.1}
+    basis: >-
+      Atmospheric CO2 has been 180-420 ppm; 150-1000 allows for scenarios and unit
+      slips stand out.
+  pco2_air: *co2
+  pco2_air_alt: *co2
+
+# -- rivers: the values river water may carry (per tracer, in the file's units) --------
+#
+# Generous: crossing one means a unit slip or a corrupt value, not a dirty river. Only
+# active rivers count, at the steps they flow.
+rivers:
+  "*":
+    report: {below: 0.0}
+    basis: A concentration cannot be negative.
+  temp:
+    report: {below: -2.5, above: 40.0}
+    basis: Colder than freezing seawater or hotter than a desert river is wrong (degC).
+  salt:
+    report: {below: 0.0, above: 1.0}
+    basis: >-
+      River water is fresh; an estuary mouth is a few PSU, but an input above 1 is
+      flagged to be looked at.
+  NO3: &nitrogen
+    report: {below: 0.0, above: 500.0}
+    basis: Heavily polluted rivers carry about 100-300 mmol/m3 of nitrate.
+  NH4: *nitrogen
+  PO4:
+    report: {below: 0.0, above: 50.0}
+    basis: Several times what a polluted river carries (mmol/m3).
+  SiO3:
+    report: {below: 0.0, above: 1000.0}
+    basis: Several times what a silica-rich river carries (mmol/m3).
+  Fe: &iron
+    report: {below: 0.0, above: 100.0}
+    basis: Several times what an iron-rich river carries (mmol/m3).
+  Lig: *iron
+  O2:
+    report: {below: 0.0, above: 600.0}
+    basis: River water is near saturation, about 250-450 mmol/m3.
+  ALK: &carbonate
+    report: {below: 0.0, above: 6000.0}
+    basis: >-
+      Hard-water rivers reach 3000-4000 mmol/m3 and seawater is about 2300, so 6000 is a
+      unit slip.
+  ALK_ALT_CO2: *carbonate
+  DIC: *carbonate
+  DIC_ALT_CO2: *carbonate
+  DOC: &doc
+    report: {below: 0.0, above: 2000.0}
+    basis: Blackwater rivers carry a few hundred to about 1500 mmol/m3 of DOC.
+  DOCr: *doc
+  DON: &don
+    report: {below: 0.0, above: 200.0}
+    basis: About a tenth of the DOC bound (mmol/m3).
+  DONr: *don
+  DOP: &dop
+    report: {below: 0.0, above: 20.0}
+    basis: About a hundredth of the DOC bound (mmol/m3).
+  DOPr: *dop
+
+# -- checks: the number a check's record carries, by check id ---------------------------
+checks:
+  health.nonfinite:
+    stop: {above: 0}
+    basis: >-
+      NaN or Inf in an ocean cell of model output means the run has blown up. The value
+      is the count of such cells at the worst restart.
+  health.copy:
+    report: {above: 0}
+    basis: >-
+      A variable identical to another everywhere: ALK_ALT_CO2 equal to ALK means the
+      CDR perturbation never entered. The value is how many restarts.
+  health.all_zero:
+    report: {above: 0}
+    basis: A variable that is zero in every ocean cell. The value is how many restarts.
+  health.layer_depth:
+    report: {above: 0.1}
+    basis: >-
+      A boundary-layer depth (hbls, hbbl) lies between 0 and the local depth of the
+      water. The value is the percent of ocean cells outside that at the worst restart;
+      over 0.1% is a problem, not a rounding at the bottom.
+  health.step:
+    report: {above: 20}
+    basis: >-
+      A change between adjacent restarts more than 20 times the series' median rate
+      (and over 0.1% of its value) is a restart or forcing discontinuity, not drift.
+      The value is that ratio.
+  health.repeat:
+    report: {above: 0}
+    basis: >-
+      A restart identical to the previous one: the same file written twice, or a field
+      the model no longer updates. The value is how many restarts (a share in percent
+      for a whole restart).
+  inputs.nonfinite:
+    stop: {above: 0}
+    basis: >-
+      NaN or Inf in an ocean cell of an input file reaches the model. The value is the
+      count of such cells at the worst step.
+  inputs.copy:
+    report: {above: 0}
+    basis: A variable identical to another one of the file.
+  inputs.all_zero:
+    report: {above: 0}
+    basis: A variable that is zero in every ocean cell. The value is how many steps.
+  inputs.constant:
+    info: {above: 0}
+    basis: >-
+      One value at every ocean cell and step: right for a fixed forcing such as
+      atmospheric CO2, a mistake for most fields.
+  inputs.repeat:
+    report: {above: 0}
+    basis: >-
+      A step identical to the previous one: a forcing field that stopped changing. The
+      value is how many steps.
+  rivers.nonfinite:
+    stop: {above: 0}
+    basis: >-
+      A missing (NaN) river discharge or concentration reaches the model. The value is
+      the count of such values.
+  rivers.discharge:
+    report: {above: 0}
+    basis: A negative river discharge. The value is the count of such values.
+  rivers.placement:
+    report: {above: 0}
+    basis: >-
+      Rivers with discharge but no grid cell of their own in river_index: their water
+      may enter elsewhere or not at all. The value is how many rivers.
+  rivers.identical:
+    report: {above: 0}
+    basis: A river tracer equal to another in every river.

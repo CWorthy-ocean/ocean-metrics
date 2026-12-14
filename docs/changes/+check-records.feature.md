@@ -1,0 +1,4 @@
+Checks now report what they find as check records with a level, and a suite run gives one verdict from all of them.
+* `om.health(...).checks()`, `om.input_health(...).checks()` and `om.rivers(...).checks()` return records (`ocean_metrics.checks.CheckRecord`): the check, the source, the variable, the number judged, where and when, the limit, the level (`pass`, `info`, `report`, `stop`, or `unevaluated` when the check could not say) and a message.
+* A suite run writes every record of its `health:`, `rivers:` and `inputs:` pages to `checks.json` beside the report, worst first, and ends its log with the verdict: the worst level, where `unevaluated` ranks above `report` and below `stop`. A check page that fails adds an `unevaluated` record, never a pass.
+* `run_suite()` returns the records and the verdict as `SuiteResult.checks`, `SuiteResult.verdict` and `SuiteResult.checks_file`. The exit code keeps its meaning: whether the pages drew.

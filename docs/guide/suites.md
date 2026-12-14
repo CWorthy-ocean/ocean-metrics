@@ -152,7 +152,9 @@ Three guardrails catch a bug before hours of compute. They are meant to be used 
 The run ends with a list of every page that was skipped or failed, with the reason, its
 time and peak memory (also in `run.log` and `manifest.json`). Exit codes: `0` every page
 drew, `3` some pages skipped or flagged, `4` a page failed or the self-check found a
-bug, `1` nothing drew, `2` a schema or usage error.
+bug, `1` nothing drew, `2` a schema or usage error. The exit code says whether the
+pages drew, not what the checks found: that is the verdict in `checks.json` (see
+[Checks and the verdict](checks.md)).
 
 ## Output
 
@@ -162,6 +164,8 @@ bug, `1` nothing drew, `2` a schema or usage error.
     figures/NN_<title>.png
     metrics/<name>.csv  one row per comparison (and one CSV per table page)
     manifest.json       the expanded pages, each page's outcome, time and peak memory
+    checks.json         the verdict and every check record of the health, rivers, inputs and check pages
+    limits.yaml         the limits that judged them
     run.log             everything printed, with tracebacks of skipped pages
     suite.yaml          a copy of the suite
     refs/, run_info/    the model reference and C-Star files the report was drawn from
@@ -183,6 +187,7 @@ The rest of this page is the reference for editing a suite or writing a new one.
 name: mid-run-check              # the report folder's name
 output_dir: /path/to/diagnostics
 cache_dir: /path/to/diagnostics  # optional: where cached results accumulate
+limits: site-limits.yaml         # optional: your site's limits, over the defaults
 catalog_search_paths: [/anvil/projects/.../catalogs]   # observation catalogs; relative = to this file
 timestamped_dir: false           # true: a new report folder per run
 pdf: true                        # false: PNGs only
@@ -222,6 +227,7 @@ refresh:
       ref: refs/my_run.parquet
       keep: latest-per-file                # restarts: each file's newest record
       subchunk: {s_rho: 1, s_w: 1, eta_rho: 74}   # smaller stored chunks: depth matching reads less
+      reference_date: 2000-01-01           # only for files whose ocean_time names no epoch
   forcing:                                 # roms-tools input files
     - {name: bry, kind: boundary, files: input/*_boundary-physics_*.nc, grid: input/grid.nc}
     - {name: sfc, kind: surface, files: input/*_surface-physics_*.nc, grid: input/grid.nc}
@@ -333,7 +339,22 @@ the run's dates with `window: run`.
 - `inputs:` tabulates every variable of the input files (`om.input_health`): range and
   where it occurs, values out of range, flags such as `all zero` or `copy of X`.
 
-Pages with the same source and time share one scan. The tables are also written as CSVs.
+Pages with the same source and time share one scan. The tables are also written as CSVs,
+and each scan's check records go into `checks.json` once ([Checks and the
+verdict](checks.md)).
+
+#### The `check:` page
+
+```yaml
+- title: "CFL hotspots near the open boundaries"
+  check: {call: "halifax_checks.cfl:hotspots", args: {log: "{logs}/roms.out"}}
+```
+
+Runs a project's own check: the function named by `call` (`"package.module:function"`,
+imported from an installed package or a folder on `sys.path`) is called with `args` as
+keyword arguments, and the check records it returns are drawn as a table and judged with
+the rest. `args` take `{placeholders}` like any page. See [Adding a
+check](checks.md#adding-a-check).
 
 #### The `section:` page
 

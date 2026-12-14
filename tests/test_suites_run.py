@@ -2469,3 +2469,35 @@ def test_a_refreshed_sources_label_is_how_figures_name_it(isolated_catalogs, tmp
         isolated_catalogs / "run.yaml",
     )
     assert _catalog.source_label("GOM_bgc") == "Gulf of Maine BGC"
+
+
+def test_a_refreshed_sources_reference_date_is_written_into_its_entry(
+    isolated_catalogs, tmp_path
+):
+    _segment(tmp_path / "out.0.nc", 0.0, 1.0)
+    spec = {
+        "name": "undated",
+        "files": str(tmp_path / "out.*.nc"),
+        "ref": str(tmp_path / "refs" / "undated.json"),
+    }
+    _refresh_sources([spec], isolated_catalogs / "run.yaml")
+    from ocean_metrics import sources
+
+    derived = sources.resolve("undated").metadata.get("reference_date")
+    _refresh_sources(
+        [{**spec, "reference_date": "1995-06-01"}], isolated_catalogs / "run.yaml"
+    )
+    sources.read.cache_clear()
+    assert sources.resolve("undated").metadata["reference_date"] == "1995-06-01"
+    assert derived != "1995-06-01"
+    # and the suite schema takes the key
+    SuiteConfig.model_validate(
+        {
+            "name": "t",
+            "refresh": {
+                "catalog": "c.yaml",
+                "sources": [{**spec, "reference_date": "x"}],
+            },
+            "pages": [{"title": "s", "section": ""}],
+        }
+    )
