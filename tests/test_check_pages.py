@@ -45,6 +45,7 @@ def hook(tmp_path, monkeypatch):
     yield write
     for name in made:
         sys.modules.pop(name, None)
+        P._CHECK_PACKAGES.discard(name)
     plt.close("all")
 
 
@@ -379,6 +380,7 @@ def package_name(tmp_path):
     yield name
     for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
         del sys.modules[key]
+    P._CHECK_PACKAGES.discard(name)
 
 
 def test_a_package_of_the_same_name_in_another_folder_is_not_reused(
@@ -414,6 +416,23 @@ def test_an_edited_helper_and_a_renamed_function_are_seen_next_run(
     assert "has no 'f'" in result.checks[0].message
 
 
+def test_a_package_whose_first_import_failed_is_still_refreshed(
+    tmp_path, monkeypatch, package_name
+):
+    root = tmp_path / "proj"
+    _package(root, package_name, "pass")
+    cfl = root / package_name / "cfl.py"
+    good = cfl.read_text()
+    cfl.write_text("raise RuntimeError('the log is not there yet')\n")
+    monkeypatch.syspath_prepend(str(root))
+    page = {"title": "H", "check": {"call": f"{package_name}.cfl:f"}}
+    assert _run(tmp_path, [page]).verdict == checks.UNEVALUATED
+    cfl.write_text(good)
+    assert _run(tmp_path, [page]).verdict == "pass"
+    cfl.write_text(good.replace("'pass'", "'stop'  # edited"))
+    assert _run(tmp_path, [page]).verdict == "stop"
+
+
 def test_a_hook_that_exits_on_import_cannot_end_the_program(tmp_path, hook):
     module = hook("import sys\n\nsys.exit(4)\n")
     result = _run(tmp_path, [{"title": "H", "check": {"call": f"{module}:f"}}])
@@ -421,32 +440,44 @@ def test_a_hook_that_exits_on_import_cannot_end_the_program(tmp_path, hook):
     assert record.level == checks.UNEVALUATED and "sys.exit(4)" in record.message
 
 
-def test_a_record_that_is_not_json_fails_its_page_not_the_run(tmp_path, hook):
+def test_a_record_that_is_not_json_costs_only_itself(tmp_path, hook):
     module = hook(
         """
         from ocean_metrics.checks import CheckRecord
 
-        def odd():
-            return [CheckRecord(id="p.odd", source="s", quantity="q", level="pass",
-                                where={"thing": object()}, message="m")]
-
-        def stop():
-            return [CheckRecord(id="p.stop", source="s", quantity="q", level="stop",
-                                message="found first")]
+        def both():
+            return [
+                CheckRecord(id="p.stop", source="s", quantity="q", level="stop",
+                            message="found"),
+                CheckRecord(id="p.odd", source="s", quantity="q", level="pass",
+                            where={"thing": object()}, message="m"),
+            ]
         """
     )
-    result = _run(
-        tmp_path,
-        [
-            {"title": "Stop", "check": {"call": f"{module}:stop"}},
-            {"title": "Odd", "check": {"call": f"{module}:odd"}},
-        ],
-    )
-    assert result.verdict == "stop"
+    result = _run(tmp_path, [{"title": "Both", "check": {"call": f"{module}:both"}}])
+    assert result.pages[0].status == "ok"
+    assert result.verdict == "stop"  # the check's stop stands
     by = {r.id: r for r in result.checks}
     assert by["p.stop"].level == "stop"
-    assert by["check.page"].level == checks.UNEVALUATED
-    assert "not plain JSON" in by["check.page"].message
+    assert by["p.odd"].level == checks.UNEVALUATED
+    assert "not plain JSON" in by["p.odd"].message
+
+
+def test_a_package_the_program_imported_first_is_left_alone(
+    tmp_path, monkeypatch, package_name
+):
+    import importlib
+
+    root = tmp_path / "proj"
+    _package(root, package_name, "pass")
+    monkeypatch.syspath_prepend(str(root))
+    mine = importlib.import_module(f"{package_name}.cfl")  # the caller's own import
+    mine.REGISTERED = "the caller's state"
+    page = {"title": "H", "check": {"call": f"{package_name}.cfl:f"}}
+    assert _run(tmp_path, [page]).verdict == "pass"
+    assert _run(tmp_path, [page]).verdict == "pass"
+    assert sys.modules[f"{package_name}.cfl"] is mine  # never torn out from under it
+    assert package_name not in P._CHECK_PACKAGES
 
 
 def test_a_module_that_cannot_be_imported_says_where_to_put_it(tmp_path):

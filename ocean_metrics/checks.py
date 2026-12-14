@@ -36,10 +36,12 @@ __all__ = [
     "UNEVALUATED",
     "VERDICT_ORDER",
     "CheckRecord",
+    "as_json",
     "builtin",
     "describe",
     "judge",
     "verdict",
+    "writable",
     "write",
 ]
 
@@ -300,7 +302,7 @@ def as_json(record: CheckRecord) -> dict[str, Any]:
     return data
 
 
-def _writable(record: CheckRecord) -> CheckRecord:
+def writable(record: CheckRecord) -> CheckRecord:
     """Return ``record``, or a plain one in its place if it is not JSON.
 
     The stand-in keeps a ``stop`` (a gate must still see it) and is ``unevaluated``
@@ -340,7 +342,7 @@ def write(
     (an object a check put in its ``where``) is written as an ``unevaluated`` record
     saying so, so one bad record never costs the others.
     """
-    records = [_writable(r) for r in records]
+    records = [writable(r) for r in records]
     order = sorted(
         range(len(records)),
         key=lambda i: -VERDICT_ORDER.index(records[i].level or UNEVALUATED),

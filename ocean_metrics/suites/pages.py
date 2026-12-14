@@ -2789,6 +2789,12 @@ def _build_diagnostic(page: ExpandedPage, run_context: dict[str, Any] | None):
     return results
 
 
+#: The top-level packages a ``check:`` page imported first in this process, from a
+#: folder of their own: the ones :func:`_fresh_module` imports afresh each run. A
+#: package the program had imported before is never in it.
+_CHECK_PACKAGES: set[str] = set()
+
+
 def _is_project_code(module: Any) -> bool:
     """Return whether ``module`` is a project's own code, not an installed package.
 
@@ -2822,21 +2828,30 @@ def _fresh_module(name: str) -> Any:
     A process that runs several suites (a workflow calling ``run_suite`` for each check
     step) must not judge with code an earlier run left in :data:`sys.modules`: a check
     edited since, a helper it imports from its own package, or a package of the same
-    name in a folder that is no longer first on the path. So when ``name``'s top-level
-    package is a project's own code (:func:`_is_project_code`), it and every module
-    under it are dropped from :data:`sys.modules`, and ``name`` is imported again; its
-    import-time code runs again too. A helper outside that package (another top-level
-    module) is not re-imported: keep a project's checks in one package.
+    name in a folder that is no longer first on the path. So a top-level package that a
+    check page imported first, and that is a project's own code
+    (:func:`_is_project_code`), is remembered (:data:`_CHECK_PACKAGES`); on every later
+    run it and every module under it are dropped from :data:`sys.modules` and imported
+    again, import-time code included. A package the calling program had imported
+    before is its own and is left alone, and so is a helper outside the package: keep
+    a project's checks in one package of their own.
     """
     import sys
 
     top = name.split(".")[0]
-    cached = sys.modules.get(top)
-    if cached is not None and _is_project_code(cached):
+    if top in _CHECK_PACKAGES:
         for key in [k for k in sys.modules if k == top or k.startswith(top + ".")]:
             del sys.modules[key]
+    known = top in sys.modules
     importlib.invalidate_caches()
-    return importlib.import_module(name)
+    try:
+        return importlib.import_module(name)
+    finally:
+        # remembered even when this import failed (a log not there yet): the next run
+        # must import the corrected package afresh, not keep the half-imported one
+        new = sys.modules.get(top)
+        if not known and new is not None and _is_project_code(new):
+            _CHECK_PACKAGES.add(top)
 
 
 def _code_identity(module: Any, call: str) -> dict[str, Any]:
@@ -2898,7 +2913,7 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
     """
     from collections.abc import Iterable, Mapping
 
-    from ocean_metrics.checks import CheckRecord, as_json
+    from ocean_metrics.checks import CheckRecord, writable
 
     call = page.kwargs["call"]
     if isinstance(returned, CheckRecord):  # one record, not a list of them
@@ -2929,12 +2944,9 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
             )
     if not out:
         out = [page_unevaluated(page, f"{call} returned no check records")]
-    for record in out:  # one that cannot be written must fail this page, not the run
-        try:
-            as_json(record)
-        except ValueError as exc:
-            raise ValueError(f"page {page.title!r}: check: {call}: {exc}") from exc
-    return out
+    # a record that cannot be written as JSON is replaced by an unevaluated one; the
+    # check's other records stand
+    return [writable(r) for r in out]
 
 
 def _build_check(page: ExpandedPage, run_context: dict[str, Any] | None):

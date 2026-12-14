@@ -136,7 +136,8 @@ or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or t
 workflow that runs the suite). Each run imports a check run from a folder afresh, with
 every module of its top-level package, so an edited check (or helper beside it) is the
 one that runs; keep a project's checks in one package. A check installed into the
-environment is imported once per process. `checks.json` records each check's file and
+environment, or a package the program running the suite had imported itself, is
+imported once per process. `checks.json` records each check's file and
 its sha256.
 
 **3. Add a page** to the suite:
@@ -162,7 +163,9 @@ is filled in. Write a literal brace as `{{`.
 The page draws the records as a table in the report, and they go into `checks.json`
 and the verdict. A function that cannot be imported, raises, or returns something that
 is not check records fails the page, and the run records it as `unevaluated`
-(`check.page`); so does a function that returns no records, or calls `sys.exit`.
+(`check.page`); so does a function that returns no records, or calls `sys.exit`. A
+single record that cannot be written as JSON (an object in its `where`) is replaced by
+an `unevaluated` one, and the check's other records stand.
 
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
