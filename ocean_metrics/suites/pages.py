@@ -66,6 +66,7 @@ import warnings
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
 from itertools import product
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
@@ -2788,27 +2789,53 @@ def _build_diagnostic(page: ExpandedPage, run_context: dict[str, Any] | None):
     return results
 
 
+def _is_project_code(module: Any) -> bool:
+    """Return whether ``module`` is a project's own code, not an installed package.
+
+    Installed packages (in a ``site-packages`` or ``dist-packages`` folder) and the
+    standard library are imported once per process; only code run from a folder of
+    its own is imported afresh (:func:`_fresh_module`).
+    """
+    import sys
+    import sysconfig
+
+    top = module.__name__.split(".")[0]
+    if top in sys.stdlib_module_names or top == "ocean_metrics":
+        return False
+    where = getattr(module, "__file__", None) or next(
+        iter(getattr(module, "__path__", []) or []), None
+    )
+    if not where:
+        return False
+    parts = Path(where).resolve().parts
+    stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    return (
+        "site-packages" not in parts
+        and "dist-packages" not in parts
+        and not Path(where).resolve().is_relative_to(stdlib)
+    )
+
+
 def _fresh_module(name: str) -> Any:
     """Import module ``name`` as it is on disk and on ``sys.path`` now.
 
     A process that runs several suites (a workflow calling ``run_suite`` for each check
-    step) must not judge with a module left in :data:`sys.modules` by an earlier run:
-    one edited since, or one of the same name from a folder that is no longer first on
-    the path. So the module is found again on the current path; if that is the file
-    already imported it is reloaded, otherwise the old one is dropped and the new one
-    imported. Its parent packages are imported as usual.
+    step) must not judge with code an earlier run left in :data:`sys.modules`: a check
+    edited since, a helper it imports from its own package, or a package of the same
+    name in a folder that is no longer first on the path. So when ``name``'s top-level
+    package is a project's own code (:func:`_is_project_code`), it and every module
+    under it are dropped from :data:`sys.modules`, and ``name`` is imported again; its
+    import-time code runs again too. A helper outside that package (another top-level
+    module) is not re-imported: keep a project's checks in one package.
     """
     import sys
-    from importlib.machinery import PathFinder
 
-    parent = name.rpartition(".")[0]
-    path = importlib.import_module(parent).__path__ if parent else None
-    spec = PathFinder.find_spec(name, path)
-    cached = sys.modules.get(name)
-    if cached is not None and spec is not None:
-        if getattr(cached.__spec__, "origin", None) == spec.origin:
-            return importlib.reload(cached)
-        del sys.modules[name]
+    top = name.split(".")[0]
+    cached = sys.modules.get(top)
+    if cached is not None and _is_project_code(cached):
+        for key in [k for k in sys.modules if k == top or k.startswith(top + ".")]:
+            del sys.modules[key]
+    importlib.invalidate_caches()
     return importlib.import_module(name)
 
 
@@ -2845,6 +2872,11 @@ def _load_call(
             f"page {title!r}: check: cannot import {module_name!r} ({exc}) -- install "
             "the project's checks, or put the folder that holds them on sys.path"
         ) from exc
+    except SystemExit as exc:  # importing a check must not end the program either
+        raise RuntimeError(
+            f"page {title!r}: check: importing {module_name!r} called sys.exit"
+            f"({exc.code!r})"
+        ) from exc
     identity = _code_identity(target, call)
     for part in name.split("."):
         try:
@@ -2866,7 +2898,7 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
     """
     from collections.abc import Iterable, Mapping
 
-    from ocean_metrics.checks import CheckRecord
+    from ocean_metrics.checks import CheckRecord, as_json
 
     call = page.kwargs["call"]
     if isinstance(returned, CheckRecord):  # one record, not a list of them
@@ -2897,6 +2929,11 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
             )
     if not out:
         out = [page_unevaluated(page, f"{call} returned no check records")]
+    for record in out:  # one that cannot be written must fail this page, not the run
+        try:
+            as_json(record)
+        except ValueError as exc:
+            raise ValueError(f"page {page.title!r}: check: {call}: {exc}") from exc
     return out
 
 

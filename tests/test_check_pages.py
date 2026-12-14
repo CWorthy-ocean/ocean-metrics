@@ -352,6 +352,103 @@ def test_a_module_of_the_same_name_in_another_folder_is_not_reused(
         sys.modules.pop(name, None)
 
 
+def _package(root, name, level, *, helper_level=None):
+    """Write package ``name`` under ``root``: ``cfl.f`` returns one record at ``level``.
+
+    With ``helper_level``, ``cfl.f`` takes its level from a helper module of the
+    package instead.
+    """
+    pkg = root / name
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "__init__.py").write_text("")
+    if helper_level is not None:
+        (pkg / "helper.py").write_text(f"LEVEL = {helper_level!r}\n")
+        body = f"from {name} import helper\n\ndef f():\n    level = helper.LEVEL\n"
+    else:
+        body = f"def f():\n    level = {level!r}\n"
+    body += (
+        "    return [{'id': 'p', 'source': " + repr(str(root)) + ", 'quantity': 'q',"
+        " 'level': level, 'message': 'm'}]\n"
+    )
+    (pkg / "cfl.py").write_text(body)
+
+
+@pytest.fixture
+def package_name(tmp_path):
+    name = f"om_pkg_{tmp_path.name}".replace("-", "_")
+    yield name
+    for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
+        del sys.modules[key]
+
+
+def test_a_package_of_the_same_name_in_another_folder_is_not_reused(
+    tmp_path, monkeypatch, package_name
+):
+    _package(tmp_path / "a", package_name, "pass")
+    _package(tmp_path / "b", package_name, "stop")
+    page = {"title": "H", "check": {"call": f"{package_name}.cfl:f"}}
+    with monkeypatch.context() as m:
+        m.syspath_prepend(str(tmp_path / "a"))
+        assert _run(tmp_path, [page]).verdict == "pass"
+    with monkeypatch.context() as m:
+        m.syspath_prepend(str(tmp_path / "b"))
+        result = _run(tmp_path, [page])
+    assert result.verdict == "stop"
+    assert result.checks[0].source == str(tmp_path / "b")
+
+
+def test_an_edited_helper_and_a_renamed_function_are_seen_next_run(
+    tmp_path, monkeypatch, package_name
+):
+    root = tmp_path / "proj"
+    _package(root, package_name, None, helper_level="pass")
+    monkeypatch.syspath_prepend(str(root))
+    page = {"title": "H", "check": {"call": f"{package_name}.cfl:f"}}
+    assert _run(tmp_path, [page]).verdict == "pass"
+    (root / package_name / "helper.py").write_text("LEVEL = 'stop'  # edited\n")
+    assert _run(tmp_path, [page]).verdict == "stop"
+    cfl = root / package_name / "cfl.py"
+    cfl.write_text(cfl.read_text().replace("def f():", "def g():"))
+    result = _run(tmp_path, [page])
+    assert result.verdict == checks.UNEVALUATED
+    assert "has no 'f'" in result.checks[0].message
+
+
+def test_a_hook_that_exits_on_import_cannot_end_the_program(tmp_path, hook):
+    module = hook("import sys\n\nsys.exit(4)\n")
+    result = _run(tmp_path, [{"title": "H", "check": {"call": f"{module}:f"}}])
+    (record,) = result.checks
+    assert record.level == checks.UNEVALUATED and "sys.exit(4)" in record.message
+
+
+def test_a_record_that_is_not_json_fails_its_page_not_the_run(tmp_path, hook):
+    module = hook(
+        """
+        from ocean_metrics.checks import CheckRecord
+
+        def odd():
+            return [CheckRecord(id="p.odd", source="s", quantity="q", level="pass",
+                                where={"thing": object()}, message="m")]
+
+        def stop():
+            return [CheckRecord(id="p.stop", source="s", quantity="q", level="stop",
+                                message="found first")]
+        """
+    )
+    result = _run(
+        tmp_path,
+        [
+            {"title": "Stop", "check": {"call": f"{module}:stop"}},
+            {"title": "Odd", "check": {"call": f"{module}:odd"}},
+        ],
+    )
+    assert result.verdict == "stop"
+    by = {r.id: r for r in result.checks}
+    assert by["p.stop"].level == "stop"
+    assert by["check.page"].level == checks.UNEVALUATED
+    assert "not plain JSON" in by["check.page"].message
+
+
 def test_a_module_that_cannot_be_imported_says_where_to_put_it(tmp_path):
     result = _run(
         tmp_path, [{"title": "H", "check": {"call": "no_such_project.checks:f"}}]

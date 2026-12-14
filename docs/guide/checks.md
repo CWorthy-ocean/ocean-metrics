@@ -133,8 +133,11 @@ A value that is NaN is never a pass: the record becomes `unevaluated`.
 
 **2. Make the module importable.** Install your project's checks into the environment,
 or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or the
-workflow that runs the suite). Each run imports the module afresh, so an edited check is
-the one that runs, and `checks.json` records the file that judged and its sha256.
+workflow that runs the suite). Each run imports a check run from a folder afresh, with
+every module of its top-level package, so an edited check (or helper beside it) is the
+one that runs; keep a project's checks in one package. A check installed into the
+environment is imported once per process. `checks.json` records each check's file and
+its sha256.
 
 **3. Add a page** to the suite:
 
