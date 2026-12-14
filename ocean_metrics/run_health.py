@@ -2665,21 +2665,49 @@ def _rule_bound(rule: Rule) -> str:
     return text
 
 
+def _stop_bound(rule: Rule) -> str:
+    """Return what a stop rule stops on, short: ``stop < −2 (bottom > 20 m)``."""
+    if rule.below is not None and rule.above is not None:
+        text = f"stop outside {_minus(rule.below)} to {_minus(rule.above)}"
+    elif rule.below is not None:
+        text = f"stop < {_minus(rule.below)}"
+    else:
+        text = f"stop > {_minus(rule.above)}"
+    where = rule.where
+    if where is not None:
+        parts = [
+            f"{sign} {value:g} m"
+            for sign, value in (
+                (">", where.bottom_deeper_than),
+                ("<", where.bottom_shallower_than),
+            )
+            if value is not None
+        ]
+        text += f" (bottom {', '.join(parts)})"
+    return text
+
+
+def _limit_bound_text(limit) -> str:
+    """Return a range limit short, a line each: what it allows, then what stops.
+
+    The report rules as the values they allow (``−2 to 25``, ``≥ 0``), then each stop
+    rule as the values it stops on (``stop < −2 (bottom > 20 m)``): a cell outside
+    either is counted as out of bounds. The info rules for a limit with neither.
+    """
+    lines = [_rule_bound(r) for r in limit.report]
+    lines += [_stop_bound(r) for r in limit.stop]
+    return "\n".join(lines or [_rule_bound(r) for r in limit.info])
+
+
 def _bound_text(variable: str, limits: Limits) -> str:
     """Return the bound a variable's "bad" count is measured against, short.
 
-    The bounds of the report rules of its ``ranges`` limit, then its stop rules
-    (``stop`` before them): a cell outside either is counted. A boundary-layer depth
-    lies between 0 and the local depth.
+    :func:`_limit_bound_text` of its ``ranges`` limit; a boundary-layer depth lies
+    between 0 and the local depth.
     """
     if variable in _LAYER_DEPTHS:
         return "0 to depth"
-    limit = limits.range_for(variable)[1]
-    return "; ".join(
-        ("stop " if level == "stop" else "") + _rule_bound(r)
-        for level, r in limit.rules()
-        if level in ("report", "stop")
-    ) or "; ".join(_rule_bound(r) for r in limit.info)
+    return _limit_bound_text(limits.range_for(variable)[1])
 
 
 def _tick_label(ax):

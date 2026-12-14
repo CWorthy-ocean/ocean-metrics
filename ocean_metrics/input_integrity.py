@@ -79,6 +79,7 @@ from ocean_metrics.run_health import (
     _draw_grid,
     _draw_title,
     _lay_out,
+    _limit_bound_text,
     _lonlat,
     _meters,
     _mid_lon,
@@ -195,30 +196,13 @@ def bounds(variable: str, limits: Limits | None = None) -> tuple[float, float]:
     return limit.report_bounds()
 
 
-def _side_text(low: float, high: float) -> str:
-    if math.isinf(high):
-        if math.isinf(low):
-            return "any value"
-        return "≥ 0" if low == 0 else f"≥ {_minus(low)}"
-    if math.isinf(low):
-        return f"≤ {_minus(high)}"
-    return f"{_minus(low)} to {_minus(high)}"
-
-
 def _bound_text(limit: Limit) -> str:
     """Return the rules a variable's "bad" percentage is measured against, short.
 
-    The report rules, then any stop rules (``stop`` before them): a cell outside
-    either is counted.
+    :func:`ocean_metrics.run_health._limit_bound_text`: a line for what the report rules
+    allow, then a line per stop rule, so the table's column stays narrow.
     """
-    texts = [
-        ("stop " if level == "stop" else "")
-        + _side_text(*r.bounds())
-        + (f" ({r.where.text()})" if r.where is not None else "")
-        for level, r in limit.rules()
-        if level in ("report", "stop")
-    ]
-    return "; ".join(texts) or "no report limit"
+    return _limit_bound_text(limit) or "no report limit"
 
 
 # --------------------------------------------------------------------------------------
