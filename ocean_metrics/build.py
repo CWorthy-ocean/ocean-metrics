@@ -574,10 +574,10 @@ def _netcdf3_fills(vds, parser):
 
     A netCDF-3 file states a fill only as a ``_FillValue`` attribute; a variable
     without one has its type's default fill (``netCDF4.default_fillvals``).
-    virtualizarr's ``NetCDF3Parser`` (2.8.0) gives such a variable no fill, zarr then
-    takes 0, and xarray masks a reference's fill as ``_FillValue``: every exact 0 read
-    back as NaN (MARBL pH in the cells MARBL skips, a grid's ``mask_rho`` on land, an
-    integer flag). The default fill is what the HDF parser records for a netCDF-4
+    virtualizarr's ``NetCDF3Parser`` (2.8.0) records the dtype's zero for such a
+    variable instead, and xarray masks a reference's fill as ``_FillValue``: every exact
+    0 read back as NaN (MARBL pH in the cells MARBL skips, a grid's ``mask_rho`` on
+    land, an integer flag). The default fill is what the HDF parser records for a netCDF-4
     variable without one, so a netCDF-3 file now reads through its reference as the
     same data written as netCDF-4 does. A declared ``_FillValue`` is already the
     parser's, and text (``char``) keeps its own. Anything ``parser`` did not read as
@@ -4155,8 +4155,9 @@ def _forcing_reference(
     (``concat_dim``, ``loadable_variables``, ``keep``, and ``subchunk`` when given), and
     the reference format (:data:`_REFERENCE_FORMAT`). The reference is reused when the
     sidecar matches the call exactly; a touched or added file, a reference built by an
-    older ocean-metrics, or any other difference, rebuilds it. The stale sidecar is removed *before*
-    the rebuild and the new one written (temp file, ``os.replace``) only *after* it
+    older ocean-metrics, or any other difference, rebuilds it. The stale sidecar is
+    removed *before* the rebuild and the new one written (temp file, ``os.replace``)
+    only *after* it
     succeeds, so a crash never leaves a sidecar vouching for a broken reference. A file
     that looks unfinished (:func:`_partition_unfinished`) raises rather than being left
     out, so the sidecar always describes every file the reference holds.
@@ -5298,7 +5299,7 @@ def ensure_catalog(
         changes = _sources_diff(prev, want, grid) if prev is not None else []
         if prev is None:
             say("rebuilding (no record of what it was built from)")
-        elif prev.get("reference_format") != want["reference_format"]:
+        elif not changes and prev.get("reference_format") != want["reference_format"]:
             say("rebuilding (its references were built by an older ocean-metrics)")
         elif not changes:
             # the record still matches; what it describes is gone (a deleted ref)

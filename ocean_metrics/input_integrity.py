@@ -97,7 +97,9 @@ _TITLE_WRAP = 70
 
 #: Bumped when the statistics a scan records, or how they are computed, change, so a
 #: cached variable from before is not served as one from after. Part of every key.
-INPUT_VERSION = 2
+#: 3: netCDF-3 forcing read through a reference keeps its zeros, which read as NaN; the
+#: corner sample in the key can miss them (:func:`ocean_metrics.build._netcdf3_fills`).
+INPUT_VERSION = 3
 
 #: Inclusive ``(low, high)`` plausible range of the variables only forcing files carry
 #: (the tracers and physics ROMS output also has are bounded by

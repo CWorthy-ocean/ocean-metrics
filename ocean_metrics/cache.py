@@ -156,7 +156,9 @@ __all__ = [
 #: the classic formats, as many grids are) read every exact 0 as NaN, and
 #: :func:`ocean_metrics.build._netcdf3_fills` now keeps them. The rebuilt reference sits
 #: at the same path under the same entry, so the key would not move, and a lane read
-#: before would keep the NaNs.
+#: before would keep the NaNs. Unlike the positionless-station fix above, nothing in a
+#: cached lane says which reference format it was read from, so there is no narrower
+#: discard: every entry is re-keyed once.
 _FORMAT_VERSION = 10
 
 #: Zarr stores variables in its own (alphabetical) order, so a round trip would

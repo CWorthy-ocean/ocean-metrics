@@ -981,7 +981,8 @@ def test_a_ref_built_by_an_older_version_is_rebuilt_once(layouts, monkeypatch):
     _add(cat, "a", case, layouts["grid"], ref=ref)
     side = Path(str(ref) + ".sources.json")
     state = json.loads(side.read_text())
-    assert state.pop("reference_format") == build._REFERENCE_FORMAT
+    assert state.get("reference_format") == build._REFERENCE_FORMAT
+    del state["reference_format"]
     side.write_text(json.dumps(state))
     _add(cat, "b", case, layouts["grid"], ref=ref)
     assert watch.builds == 2

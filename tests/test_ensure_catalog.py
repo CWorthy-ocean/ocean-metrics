@@ -145,7 +145,8 @@ def test_references_built_by_an_older_version_are_rebuilt_once(run, out, spies, 
 
     _ensure(run, out)
     rec = json.loads(_sidecar(out).read_text())
-    assert rec.pop("reference_format") == build_mod._REFERENCE_FORMAT
+    assert rec.get("reference_format") == build_mod._REFERENCE_FORMAT
+    del rec["reference_format"]
     _sidecar(out).write_text(json.dumps(rec))
     capsys.readouterr()
     _ensure(run, out)

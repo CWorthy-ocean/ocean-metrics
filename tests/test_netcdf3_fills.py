@@ -33,6 +33,9 @@ VARIABLES = {
     "flag": ("i4", ("time", "x"), [[0, 1, 0, 2, 3], [0, 0, 4, 5, 6]], None),
     "count": ("i2", ("x",), [0, 1, 0, 2, 3], None),
     "declared": ("f8", ("time", "x"), [[0, -999, 0, 1, 2], [3, 0, 4, 5, 6]], -999.0),
+    # coordinates: the dimension's own, and one named by pH's ``coordinates``
+    "x": ("f8", ("x",), [0, 1, 2, 3, 4], None),
+    "lon": ("f8", ("x",), [0, -1, 0, 1, 2], None),
 }
 
 
@@ -46,6 +49,7 @@ def _write(path, fmt):
         for name, (kind, dims, values, fill) in VARIABLES.items():
             var = nc.createVariable(name, kind, dims, fill_value=fill)
             var[:] = np.array(values)
+        nc.variables["pH"].coordinates = "lon"
     return path
 
 
@@ -71,6 +75,9 @@ def test_a_netcdf3_file_reads_through_its_reference_as_netcdf4_does(
     assert np.count_nonzero(ours["flux"].values == 0) == 4
     assert np.count_nonzero(ours["flag"].values == 0) == 4
     assert np.count_nonzero(ours["count"].values == 0) == 2
+    assert {"x", "lon"} <= set(ours.coords)
+    assert ours["x"].values.tolist() == [0, 1, 2, 3, 4]
+    assert ours["lon"].values.tolist() == [0, -1, 0, 1, 2]
     # missing: only netCDF's own default fill, and the fill a file declares
     assert np.isnan(ours["pH"].values).tolist() == [
         [False, False, False, False, True],
