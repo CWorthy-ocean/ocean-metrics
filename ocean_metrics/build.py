@@ -569,6 +569,53 @@ def _parser_for(target):
     return NetCDF3Parser() if fmt in ("netcdf3", "cdf5") else HDFParser()
 
 
+def _netcdf3_fills(vds, parser):
+    """Return ``vds`` with each netCDF-3 variable's fill as netCDF defines it.
+
+    A netCDF-3 file states a fill only as a ``_FillValue`` attribute; a variable
+    without one has its type's default fill (``netCDF4.default_fillvals``).
+    virtualizarr's ``NetCDF3Parser`` (2.8.0) gives such a variable no fill, zarr then
+    takes 0, and xarray masks a reference's fill as ``_FillValue``: every exact 0 read
+    back as NaN (MARBL pH in the cells MARBL skips, a grid's ``mask_rho`` on land, an
+    integer flag). The default fill is what the HDF parser records for a netCDF-4
+    variable without one, so a netCDF-3 file now reads through its reference as the
+    same data written as netCDF-4 does. A declared ``_FillValue`` is already the
+    parser's, and text (``char``) keeps its own. Anything ``parser`` did not read as
+    netCDF-3 is returned unchanged.
+    """
+    import dataclasses
+
+    import numpy as np
+    import xarray as xr
+    from netCDF4 import default_fillvals
+    from virtualizarr.manifests import ManifestArray
+    from virtualizarr.parsers import NetCDF3Parser
+
+    if not isinstance(parser, NetCDF3Parser):
+        return vds
+    fixed = {}
+    for name, var in vds.variables.items():
+        marr = var.data
+        if not isinstance(marr, ManifestArray) or "_FillValue" in var.attrs:
+            continue
+        dtype = np.dtype(marr.dtype)
+        if dtype.kind not in "iuf":
+            continue
+        metadata = dataclasses.replace(
+            marr.metadata, fill_value=default_fillvals[f"{dtype.kind}{dtype.itemsize}"]
+        )
+        fixed[name] = var.copy(
+            deep=False,
+            data=ManifestArray(metadata=metadata, chunkmanifest=marr.manifest),
+        )
+    coords = {name: var for name, var in fixed.items() if name in vds.coords}
+    if coords:
+        # indexes={}: a dimension coordinate left virtual has no index, and building
+        # one would read its values
+        vds = vds.assign_coords(xr.Coordinates(coords, indexes={}))
+    return vds.assign({name: var for name, var in fixed.items() if name not in coords})
+
+
 def detect_concat(file) -> tuple[str, tuple[str, ...]]:
     """Return ``(concat_dim, loadable_variables)`` inferred from one output file.
 
@@ -1199,6 +1246,7 @@ def make_kerchunk(
             preprocess=preprocess,
             **_STATIC_STAYS_STATIC,
         )
+        vds = _netcdf3_fills(vds, parser)
         _warn_if_concat_axis_is_disordered(vds, concat_dim, loadable_variables, paths)
         if keep != "all":
             # "latest-per-file" only handles the within-file case (its preprocess=,
@@ -1218,10 +1266,14 @@ def make_kerchunk(
             gurl, gstore = _store_for(grid)
             # its own parser: a netCDF-3 grid beside netCDF-4 output is the norm
             # for ROMS, and the two formats need different readers
-            vgrid = open_virtual_dataset(
-                url=gurl,
-                registry=ObjectStoreRegistry({gurl: gstore}),
-                parser=_parser_for(grid),
+            gparser = _parser_for(grid)
+            vgrid = _netcdf3_fills(
+                open_virtual_dataset(
+                    url=gurl,
+                    registry=ObjectStoreRegistry({gurl: gstore}),
+                    parser=gparser,
+                ),
+                gparser,
             )
             vds = xr.merge(
                 [vds, vgrid],
@@ -4025,6 +4077,13 @@ def _file_stamps(files, *, what: str = "") -> list[dict[str, Any]]:
     return stamps
 
 
+#: Recorded in every ``.sources.json`` a reference is built under, and bumped when a
+#: reference built from the same files and arguments would now read differently, so
+#: that one built before is rebuilt instead of reused. A record without it is format 1.
+#: 2: a netCDF-3 variable without a ``_FillValue`` keeps its zeros (:func:`_netcdf3_fills`).
+_REFERENCE_FORMAT = 2
+
+
 def _read_sidecar(
     target: Path, also_needs: Sequence[Path] = ()
 ) -> dict[str, Any] | None:
@@ -4092,10 +4151,11 @@ def _forcing_reference(
     A 37 GB-per-file hourly forcing set takes minutes to open with ``open_mfdataset``
     on every read; a reference makes later opens take seconds. Next to it,
     ``<ref>.sources.json`` records what it was built from: every file's resolved path,
-    size and mtime (in the order given), and the arguments that shaped it
-    (``concat_dim``, ``loadable_variables``, ``keep``, and ``subchunk`` when given). The
-    reference is reused when the sidecar matches the call exactly; a touched or added
-    file, or any other difference, rebuilds it. The stale sidecar is removed *before*
+    size and mtime (in the order given), the arguments that shaped it
+    (``concat_dim``, ``loadable_variables``, ``keep``, and ``subchunk`` when given), and
+    the reference format (:data:`_REFERENCE_FORMAT`). The reference is reused when the
+    sidecar matches the call exactly; a touched or added file, a reference built by an
+    older ocean-metrics, or any other difference, rebuilds it. The stale sidecar is removed *before*
     the rebuild and the new one written (temp file, ``os.replace``) only *after* it
     succeeds, so a crash never leaves a sidecar vouching for a broken reference. A file
     that looks unfinished (:func:`_partition_unfinished`) raises rather than being left
@@ -4117,6 +4177,7 @@ def _forcing_reference(
     ref = _local_path(ref)
     stamps = _file_stamps(files, what=_FORCING_REMOTE)
     want = {
+        "reference_format": _REFERENCE_FORMAT,
         "files": stamps,
         "concat_dim": concat_dim,
         "loadable_variables": list(loadable_variables),
@@ -5136,7 +5197,9 @@ def ensure_catalog(
     (so the files must be local), the grid file's, and the arguments of the call
     (``title``, ``description``, ``catalog_kwargs``, ``kerchunk_kwargs`` and where the
     references go). A file added, removed or rewritten, a stream added or removed, or
-    any argument changed triggers a rebuild; a missing catalog or reference does too.
+    any argument changed triggers a rebuild; a missing catalog or reference does too,
+    and so do references built by an older ocean-metrics that reads them differently
+    (:data:`_REFERENCE_FORMAT`).
     What was built from is recorded in ``<out>.sources.json`` next to the catalog
     (catalog discovery globs only ``*.yaml``, so it is never mistaken for one). It is
     removed before a rebuild and written, atomically, only after the rebuild
@@ -5204,6 +5267,7 @@ def ensure_catalog(
 
     stamps = {name: _file_stamps(files) for name, files in resolved.items()}
     want = {
+        "reference_format": _REFERENCE_FORMAT,
         "streams": stamps,
         "grid": _file_stamps([grid])[0] if grid is not None else None,
         "refs": {name: str(refs_dir / f"{name}.parquet") for name in stamps},
@@ -5234,6 +5298,8 @@ def ensure_catalog(
         changes = _sources_diff(prev, want, grid) if prev is not None else []
         if prev is None:
             say("rebuilding (no record of what it was built from)")
+        elif prev.get("reference_format") != want["reference_format"]:
+            say("rebuilding (its references were built by an older ocean-metrics)")
         elif not changes:
             # the record still matches; what it describes is gone (a deleted ref)
             say("rebuilding (a reference it points at is missing)")

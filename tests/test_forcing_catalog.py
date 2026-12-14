@@ -970,6 +970,25 @@ def test_touching_or_adding_a_file_rebuilds_the_ref(layouts, monkeypatch):
     assert sources.read("d").sizes["time"] == 4 * CO2_N
 
 
+def test_a_ref_built_by_an_older_version_is_rebuilt_once(layouts, monkeypatch):
+    """A record without the current reference format: the reference reads differently."""
+    import json
+
+    case = _case_co2(layouts["tmp"], layouts["grid"])
+    ref = layouts["tmp"] / "r.parquet"
+    watch = _Watch(monkeypatch, case[1])
+    cat = build.new_catalog()
+    _add(cat, "a", case, layouts["grid"], ref=ref)
+    side = Path(str(ref) + ".sources.json")
+    state = json.loads(side.read_text())
+    assert state.pop("reference_format") == build._REFERENCE_FORMAT
+    side.write_text(json.dumps(state))
+    _add(cat, "b", case, layouts["grid"], ref=ref)
+    assert watch.builds == 2
+    _add(cat, "c", case, layouts["grid"], ref=ref)
+    assert watch.builds == 2
+
+
 def test_the_order_of_the_files_is_part_of_freshness(layouts, monkeypatch):
     """The files join in the order given, so another order is another reference."""
     _, files, kwargs = _case_co2(layouts["tmp"], layouts["grid"])

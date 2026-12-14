@@ -139,6 +139,23 @@ def test_an_added_file_triggers_a_rebuild_with_the_new_step(run, out, spies, cap
     assert open_reference(ref).sizes["time"] == 3
 
 
+def test_references_built_by_an_older_version_are_rebuilt_once(run, out, spies, capsys):
+    """A record without the current reference format: its references read differently."""
+    import json
+
+    _ensure(run, out)
+    rec = json.loads(_sidecar(out).read_text())
+    assert rec.pop("reference_format") == build_mod._REFERENCE_FORMAT
+    _sidecar(out).write_text(json.dumps(rec))
+    capsys.readouterr()
+    _ensure(run, out)
+    assert spies["build"] == 2
+    assert spies["clear"] == 1
+    assert "built by an older ocean-metrics" in capsys.readouterr().out
+    _ensure(run, out)
+    assert spies["build"] == 2
+
+
 def test_a_changed_build_argument_triggers_a_rebuild(run, out, spies, capsys):
     """Same files but different kerchunk options produce different refs."""
     _ensure(run, out)
