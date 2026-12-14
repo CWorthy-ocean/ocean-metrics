@@ -209,7 +209,9 @@ Older output has no window, so declare where its stamps fall with `time_stamp`:
 `"end"` for `_bgc_avg` and `_cdr` (ucla-roms stamps them at the window end),
 `"center"` for physics `_avg`, or `"start"`. A `"start"` or `"end"` record moves to the
 middle by half the record spacing; a `"center"` one keeps its stamp, which for physics
-`_avg` is half a model step past the middle. History and restart files ignore it:
+`_avg` is half a model step past the middle. Declare it on each averaged entry, not
+on a whole run: history and restart files ignore it, but a `_bgc` snapshot file says
+nothing that marks it as snapshots, so it would be shifted too:
 
 ```python
 build.add_source(cat, "old_bgc", "refs/old_bgc.parquet", time_stamp="end")
