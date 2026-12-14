@@ -864,6 +864,38 @@ def _check_lines(verdict: str | None, records: list[Any]) -> list[str]:
     return lines
 
 
+def _mode_tag(smoke: int | None, self_check: bool, only_globs: list[str]) -> str:
+    """Return what a test run adds to its report folder's name (``-smoke``, ...)."""
+    return "".join(
+        tag
+        for on, tag in (
+            (smoke is not None, "-smoke"),
+            (self_check, "-selfcheck"),
+            (bool(only_globs), _only_tag(only_globs) if only_globs else ""),
+        )
+        if on
+    )
+
+
+def _drop_stale_verdict(raw: Any, mode_tag: str) -> None:
+    """Delete the ``checks.json`` an earlier run left in this suite's report folder.
+
+    Called before anything that can fail, from the suite as parsed (``raw``, a mapping;
+    even one that did not validate, as far as its ``name`` and ``output_dir`` can be
+    read), so a run that fails never leaves the previous run's verdict behind. A
+    timestamped report folder is new each run and has none.
+    """
+    from ocean_metrics import outputs
+
+    if not isinstance(raw, dict) or raw.get("timestamped_dir"):
+        return
+    name, out = raw.get("name"), raw.get("output_dir")
+    if not isinstance(name, str) or (out is not None and not isinstance(out, str)):
+        return
+    folder = Path(out).expanduser() if out else outputs.base_dir()
+    (folder / outputs.slug(name + mode_tag) / "checks.json").unlink(missing_ok=True)
+
+
 def _output_dir(suite: Any) -> Path:
     """Return the folder a suite's report folders go in (``output_dir:``, or the default)."""
     from ocean_metrics import outputs
@@ -1295,7 +1327,13 @@ def run_suite(
 
     path = Path(path).expanduser()
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    suite = SuiteConfig.model_validate(raw)
+    mode_tag = _mode_tag(smoke, self_check, _only_globs(only))
+    try:
+        suite = SuiteConfig.model_validate(raw)
+    except ValueError:
+        if not list_only:
+            _drop_stale_verdict(raw, mode_tag)
+        raise
 
     if smoke is not None and smoke < 1:
         raise ValueError(f"smoke: need at least 1 time step, got {smoke}")
@@ -1315,22 +1353,12 @@ def run_suite(
         )
         if v is not None
     }
-    mode_tag = "".join(
-        tag
-        for key, tag in (
-            ("smoke", "-smoke"),
-            ("self_check", "-selfcheck"),
-            ("only", _only_tag(only_globs)),
-        )
-        if key in modes
-    )
     smoke_sources: list[str] | None = None
     smoke_dir: Path | None = None
-    if not list_only and not suite.timestamped_dir:
+    if not list_only:
         # The verdict of the run before must not outlive it: a run that fails before
         # it writes its own checks.json (a refresh, an expand error) leaves none.
-        old = _output_dir(suite) / outputs.slug(suite.name + mode_tag) / "checks.json"
-        old.unlink(missing_ok=True)
+        _drop_stale_verdict(suite.model_dump(), mode_tag)
 
     with _capture_terminal() as cap, contextlib.ExitStack() as stack:
         catalog_dirs = _resolve_catalog_dirs(suite.catalog_search_paths, path)

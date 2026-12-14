@@ -196,7 +196,9 @@ def _number(value: Any) -> float | None:
     """
     if value is None or isinstance(value, bool):
         return None
-    if not isinstance(value, (numbers.Number, str)) and not hasattr(value, "__float__"):
+    if not isinstance(value, (numbers.Number, str, bytes, bytearray)) and not hasattr(
+        value, "__float__"
+    ):
         return None
     try:
         return float(value)
@@ -286,6 +288,33 @@ def describe(record: CheckRecord) -> str:
     return f"{level} {record.id} {record.quantity} ({record.source}): {record.message}"
 
 
+def as_json(record: CheckRecord) -> dict[str, Any]:
+    """Return ``record`` as plain JSON, raising :class:`ValueError` if it is not one."""
+    try:
+        data = record.model_dump(mode="json")
+        json.dumps(data, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"check record {record.id!r} of {record.quantity!r} is not plain JSON: {exc}"
+        ) from exc
+    return data
+
+
+def _writable(record: CheckRecord) -> CheckRecord:
+    """Return ``record``, or an ``unevaluated`` one in its place if it is not JSON."""
+    try:
+        as_json(record)
+    except ValueError as exc:
+        return CheckRecord(
+            id=record.id,
+            source=str(record.source),
+            quantity=str(record.quantity),
+            level=UNEVALUATED,
+            message=f"this record could not be written: {exc}",
+        )
+    return record
+
+
 def write(
     path: Path,
     records: Iterable[CheckRecord],
@@ -301,9 +330,11 @@ def write(
     ``limits`` names the limits that judged them; ``modes`` the run's test modes
     (``smoke``, ``only``, ...), so a test-mode verdict is never read as a real one.
     ``complete=False`` marks a file written before the run finished: a run that dies
-    leaves that, not the last run's verdict.
+    leaves that, not the last run's verdict. A record that cannot be written as JSON
+    (an object a check put in its ``where``) is written as an ``unevaluated`` record
+    saying so, so one bad record never costs the others.
     """
-    records = list(records)
+    records = [_writable(r) for r in records]
     order = sorted(
         range(len(records)),
         key=lambda i: -VERDICT_ORDER.index(records[i].level or UNEVALUATED),
@@ -319,5 +350,5 @@ def write(
         "modes": modes,
         "checks": [records[i].model_dump(mode="json") for i in order],
     }
-    text = json.dumps(payload, indent=2, allow_nan=False, default=str)
+    text = json.dumps(payload, indent=2, allow_nan=False)
     path.write_text(text, encoding="utf-8")

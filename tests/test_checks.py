@@ -60,7 +60,7 @@ def test_a_stop_without_a_finite_value_still_stops():
     assert "could not be judged" in r.message
 
 
-@pytest.mark.parametrize("bad", ["nan", "inf", Decimal("NaN")])
+@pytest.mark.parametrize("bad", ["nan", "inf", Decimal("NaN"), b"nan"])
 def test_a_value_given_as_text_or_decimal_is_judged_for_its_number(bad):
     r = _record("pass", value=bad)
     assert r.level == checks.UNEVALUATED and r.value is None
@@ -71,6 +71,16 @@ def test_the_limit_is_kept_as_plain_json_values():
     r = _record("report", limit={"above": np.int64(3), "rules": [np.float32(1.5)]})
     assert r.limit == {"above": 3, "rules": [1.5]}
     json.dumps(r.model_dump(mode="json"), allow_nan=False)
+
+
+def test_one_record_that_is_not_json_never_costs_the_others(tmp_path):
+    odd = _record("stop", id="p.odd", where={"thing": object()})
+    path = tmp_path / "checks.json"
+    checks.write(path, [_record("stop", id="p.ok"), odd], verdict="stop", limits=None)
+    got = {r["id"]: r for r in json.loads(path.read_text())["checks"]}
+    assert got["p.ok"]["level"] == "stop"
+    assert got["p.odd"]["level"] == checks.UNEVALUATED
+    assert "could not be written" in got["p.odd"]["message"]
 
 
 def test_where_is_kept_as_plain_json_values():
@@ -378,6 +388,20 @@ def test_a_run_that_fails_early_leaves_no_old_verdict(tmp_path, fake_health):
     # the same suite, now broken where it expands: no report is drawn at all
     with pytest.raises(ValueError, match="placeholder"):
         _run(tmp_path, [page, {"title": "{nope}", "health": {"draw": "summary"}}])
+    assert not first.checks_file.exists()
+
+
+def test_a_suite_that_does_not_load_leaves_no_old_verdict(tmp_path, fake_health):
+    by_source, _ = fake_health
+    by_source["run"] = [_record("pass")]
+    first = _run(tmp_path, [{"title": "H", "health": {"draw": "summary"}}])
+    assert first.checks_file.exists()
+    with pytest.raises(ValueError, match="no_such_key"):
+        _run(
+            tmp_path,
+            [{"title": "H", "health": {"draw": "summary"}}],
+            no_such_key=True,
+        )
     assert not first.checks_file.exists()
 
 
