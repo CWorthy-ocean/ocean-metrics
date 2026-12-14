@@ -19,15 +19,17 @@ import pytest
 import xarray as xr
 
 from ocean_metrics import align as A
-from ocean_metrics import build, roms, sources
+from ocean_metrics import build, catalog, operators, roms, sources
 from ocean_metrics.run_health import health
 
 NS, NY, NX = 2, 3, 4
 DAY = 86400.0
 EPOCH = np.datetime64("2000-01-01T00:00:00")
-#: A stamp 86399.9999999-style: just short of the second it stands for, so a cast that
-#: truncates puts it a whole second early.
-NOISE = -3e-6
+#: Accumulated float time is never exact. The written stamps sit a few microseconds
+#: *past* their second, where the old truncating cast still landed on the right second,
+#: so the window tests fail on the old code because of the windows, not the rounding.
+#: Rounding a stamp just *short* of its second is tested on its own.
+NOISE = 3e-6
 
 
 def _secs(when) -> float:
@@ -37,9 +39,10 @@ def _secs(when) -> float:
 def _write(path, ends, *, kind="bgc", windows="all", fill_attr=False, step=DAY):
     """Write one UCLA-style averages file with a record per window ending at ``ends``.
 
-    ``kind`` is ``"bgc"`` (``avg_`` long names, no ``type``), ``"cdr"`` (neither) or
+    ``kind`` is ``"bgc"`` (``avg_`` long names, no ``type``), ``"cdr"`` (neither),
     ``"avg"`` (physics: ``type = "ROMS averages file"``, stamped at the mean of the
-    steps' times, here 60 s steps). ``windows`` is ``"all"``, ``"none"`` (both window
+    steps' times, here 60 s steps) or ``"his"`` (``type = "ROMS history file"``:
+    snapshots at ``ends``). ``windows`` is ``"all"``, ``"none"`` (both window
     variables defined, no record written: the fill), ``"first"`` (only the first record
     written) or ``"absent"`` (no window variables, ucla-roms before 0.16.0). The
     record ``i`` field is ``i + 1`` everywhere.
@@ -58,6 +61,8 @@ def _write(path, ends, *, kind="bgc", windows="all", fill_attr=False, step=DAY):
         nc.hc, nc.Vtransform, nc.theta_s, nc.theta_b = 20.0, 2, 6.0, 3.0
         if kind == "avg":
             nc.type = "ROMS averages file"
+        elif kind == "his":
+            nc.type = "ROMS history file"
         rho = ("eta_rho", "xi_rho")
         lon, lat = np.meshgrid(200.0 + np.arange(NX), 10.0 + np.arange(NY))
         for name, value in (
@@ -183,6 +188,19 @@ def test_a_record_is_stamped_at_the_middle_of_its_window(
     assert fields
     for name in fields:
         assert ds[name].attrs["cell_methods"] == "time: mean", name
+    for name in roms.AVG_WINDOW_VARIABLES:  # the windows are not means of anything
+        assert "cell_methods" not in ds[name].attrs, name
+
+
+def test_the_catalog_covers_the_windows_not_the_stamps(tmp_path, isolated_catalogs):
+    """Written at window ends, the stamps alone would start the coverage a day late."""
+    path = _write(tmp_path / "bgc.nc", _days("2012-01-01", 3))
+    _catalog(isolated_catalogs, bgc=(path, {}))
+    meta = catalog.resolve("avg:bgc").metadata
+    assert (meta["time_coverage_start"], meta["time_coverage_end"]) == (
+        "2012-01-01",
+        "2012-01-04",
+    )
 
 
 def test_windows_survive_a_kerchunk_reference(tmp_path, isolated_catalogs):
@@ -296,6 +314,42 @@ def test_a_declared_middle_is_not_mistaken_for_a_window_start(
     assert moved.values.tolist() == [1.0]
 
 
+def test_a_declared_middle_bins_a_finer_reference_into_the_right_window(
+    tmp_path, isolated_catalogs
+):
+    """The averaged lane is the frame here, so its own declaration places the bins."""
+    ends = [
+        np.datetime64("2012-01-01T12:00:00") + np.timedelta64(i, "D")
+        for i in range(1, 4)
+    ]
+    path = _write(tmp_path / "noon.nc", ends)
+    _catalog(isolated_catalogs, noon=(path, {}))
+    test = _lane(_read("noon"))
+    hours = pd.date_range("2012-01-01T13:00", "2012-01-04T12:00", freq="h")
+    # 1 inside the first window (Jan 1 12:00 to Jan 2 12:00), 2 in the second, ...
+    which = (hours - pd.Timestamp("2012-01-01T12:00")).total_seconds() // DAY + 1
+    reference = xr.DataArray(
+        which.to_numpy(), dims="time", coords={"time": hours}, name="ref"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        _, binned, report = A.match_axis(test, reference, over="time", min_overlap=1)
+    assert report["match_target"] == "test" and report["bin_anchor"] == "center"
+    assert binned.values.tolist() == [1.0, 2.0, 3.0]
+
+
+def test_a_resampled_lane_no_longer_claims_a_centered_stamp(
+    tmp_path, isolated_catalogs
+):
+    """Resample labels each bin at its start: the reader's "center" no longer holds."""
+    path = _write(tmp_path / "bgc.nc", _days("2012-01-01", 60))
+    _catalog(isolated_catalogs, bgc=(path, {}))
+    lane = _lane(_read("bgc"))
+    monthly = operators.aggregate(lane, {"time": {"resample": "1MS", "reduce": "mean"}})
+    assert A.STAMP_ATTR not in monthly["time"].attrs
+    assert A.bin_anchor_of(monthly, "time") == "start"
+
+
 def test_a_stamp_attribute_outside_the_anchors_is_refused():
     da = xr.DataArray(
         [1.0, 2.0],
@@ -339,6 +393,21 @@ def test_a_declared_stamp_moves_each_record_to_its_middle(tmp_path, isolated_cat
     center = _read("center")
     assert _times(center) == [np.datetime64(e) for e in ends]  # kept, and declared
     assert center["time"].attrs[A.STAMP_ATTR] == "center"
+
+
+def test_a_history_file_ignores_a_declared_stamp(tmp_path, isolated_catalogs):
+    """One time_stamp can go to every stream of a run: snapshots have no window."""
+    path = _write(
+        tmp_path / "his.nc", _days("2012-01-01", 2), kind="his", windows="absent"
+    )
+    _catalog(isolated_catalogs, his=(path, {"time_stamp": "end"}))
+    ds = _read("his")
+    assert _times(ds) == [
+        np.datetime64("2012-01-02T00:00:00"),
+        np.datetime64("2012-01-03T00:00:00"),
+    ]
+    assert A.STAMP_ATTR not in ds["time"].attrs
+    assert ds[ALK].attrs["cell_methods"] == "time: point"
 
 
 def test_undeclared_averages_without_windows_warn_and_keep_their_stamps(

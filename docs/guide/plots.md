@@ -253,7 +253,7 @@ How the two sources meet in time follows the same rule as space: the finer lane 
 | reference is instantaneous, not a composite | the test is sampled at those instants; an instant with no test step within half a step (a cruise after the run ends) is dropped, with a warning |
 | reference finer than the test (a mooring against a monthly product) | reference steps are averaged into the test's bins, with a warning |
 
-Bin edges come from the coarser lane's stamps, with `bin_anchor="start"`/`"center"` to override. Composite or snapshot is read from `cell_methods`, then the catalog's `period`, and failing both the finer lane is assumed to be a composite, with a warning (`time_method="nearest"` overrides). `tolerance=` (seconds) widens a nearest match. Everything it decided is in `scored[0].aligned.attrs`: `match_method`, `match_reason`, `n_matched`.
+Bin edges come from the coarser lane's stamps: where each stamp falls in its period is what the source declares (ROMS averages are stamped mid-window, see [catalogs](catalogs.md#averaged-roms-output)), else it is read off the stamps, and `bin_anchor="start"`/`"center"`/`"end"` overrides both. Composite or snapshot is read from `cell_methods`, then the catalog's `period`, and failing both the finer lane is assumed to be a composite, with a warning (`time_method="nearest"` overrides). `tolerance=` (seconds) widens a nearest match. Everything it decided is in `scored[0].aligned.attrs`: `match_method`, `match_reason`, `n_matched`.
 
 ### Maps of station metrics
 

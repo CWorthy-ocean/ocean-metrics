@@ -207,16 +207,18 @@ TIME_UNIT_SECONDS = {
 
 #: The variables beside ``ocean_time`` that hold each averaged record's window,
 #: ``(avg_begin_time, avg_end_time]``, in ``ocean_time``'s units. ucla-roms writes them
-#: in every averages file from 0.16.0 on (physics ``_avg``, ``_bgc_avg``,
-#: ``_bgc_dia_avg``, ``_cdr``). A ``_cdr`` file written without averaging defines both
-#: and leaves every record at the fill value: it holds snapshots.
+#: in ``_cdr`` output from 0.13.1 and in every averages file from 0.16.0 (physics
+#: ``_avg``, ``_bgc_avg``, ``_bgc_dia_avg``). A ``_cdr`` file written without averaging
+#: defines both and leaves every record at the fill value: it holds snapshots. A
+#: ``_cdrgas`` bracket record has begin equal to end: an instant, kept at its time.
 AVG_WINDOW_VARIABLES = ("avg_begin_time", "avg_end_time")
 
 #: The catalog-entry key that says where an averaged record's stamp falls in its window,
 #: one of :data:`ocean_metrics.align.BIN_ANCHORS`, for output with no
 #: :data:`AVG_WINDOW_VARIABLES` (ucla-roms before 0.16.0). ucla-roms stamps physics
 #: ``_avg`` records mid-window and ``_bgc_avg``, ``_bgc_dia_avg`` and ``_cdr`` records at
-#: the window end. A file's own windows win over this key.
+#: the window end. A file's own windows win over this key, and a history or restart
+#: file, whose records are snapshots, ignores it.
 TIME_STAMP_KEY = "time_stamp"
 
 #: A window value this large is a fill. ucla-roms sets no ``_FillValue`` on the window
@@ -307,17 +309,62 @@ def _decode_time(ds: xr.Dataset, meta: dict[str, Any]) -> xr.Dataset:
     return ds.assign_coords(time=(tdim, times, attrs))
 
 
+def _file_type_says(ds: xr.Dataset, word: str) -> bool:
+    """Whether the file's global ``type`` contains ``word`` ("average", "history")."""
+    return word in str(ds.attrs.get("type", "")).casefold()
+
+
+def _named_average(da: xr.DataArray) -> bool:
+    """Whether a variable's ``long_name`` marks it a period mean (``avg_Alkalinity``)."""
+    return str(da.attrs.get("long_name", "")).startswith("avg_")
+
+
 def _says_averaged(ds: xr.Dataset) -> bool:
     """Whether the file says its records are period means (see _stamp_time_semantics).
 
     ROMS says so only in passing: an averages file's ``type`` contains "average", and
-    a biogeochemical variable's ``long_name`` starts with ``avg_``.
+    a biogeochemical variable's ``long_name`` starts with ``avg_``. A ``_cdr`` file
+    says neither.
     """
-    if "average" in str(ds.attrs.get("type", "")).casefold():
-        return True
-    return any(
-        str(da.attrs.get("long_name", "")).startswith("avg_")
-        for da in ds.data_vars.values()
+    return _file_type_says(ds, "average") or any(
+        _named_average(da) for da in ds.data_vars.values()
+    )
+
+
+def record_windows(
+    ds: xr.Dataset, per: int, epoch: str
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return each record's averaging window ``(begin, end)`` as ``datetime64[s]``.
+
+    Read from :data:`AVG_WINDOW_VARIABLES` in ``ocean_time``'s unit (``per`` seconds,
+    :func:`time_unit_seconds`) and ``epoch`` (:func:`time_epoch`). ``None`` when the
+    file has no window variables or every record is a fill (snapshots). Raises when
+    some records have a window and others do not.
+    """
+    begin_name, end_name = AVG_WINDOW_VARIABLES
+    if begin_name not in ds.variables or end_name not in ds.variables:
+        return None
+    begin = np.asarray(ds[begin_name].values, dtype="float64")
+    end = np.asarray(ds[end_name].values, dtype="float64")
+    windowed = (
+        np.isfinite(begin)
+        & np.isfinite(end)
+        & (np.abs(begin) < _WINDOW_FILL_FLOOR)
+        & (np.abs(end) < _WINDOW_FILL_FLOOR)
+        & (begin <= end)
+    )
+    if not windowed.any():
+        return None
+    if not windowed.all():
+        raise ValueError(
+            f"{int((~windowed).sum())} of the {windowed.size} records have no averaging "
+            f"window in {begin_name}/{end_name} (a fill value, or a begin after the "
+            "end) and the rest have one: the source mixes averaged and instantaneous "
+            "records, as output from runs with different averaging settings would. "
+            "Make one catalog entry for each."
+        )
+    return decode_relative_time(begin, per, epoch), decode_relative_time(
+        end, per, epoch
     )
 
 
@@ -330,13 +377,12 @@ def _record_times(
     declare that (:data:`ocean_metrics.align.STAMP_ATTR` is ``"center"``), so binning
     does not guess it from the stamps. Where the window comes from:
 
-    - **The file's own window** (:data:`AVG_WINDOW_VARIABLES`, ucla-roms 0.16.0 on): the
-      midpoint of ``avg_begin_time`` and ``avg_end_time``, read in ``ocean_time``'s
-      units and epoch. If every record is a fill, the file holds snapshots and keeps
-      ``ocean_time``. A mix of the two is an error.
+    - **The file's own window** (:func:`record_windows`, ucla-roms 0.16.0 on): the
+      midpoint of ``avg_begin_time`` and ``avg_end_time``. If every record is a fill,
+      the file holds snapshots and keeps ``ocean_time``.
     - **The entry's** :data:`TIME_STAMP_KEY`, for a file without them: the stamp moves
       to the middle by half the median record spacing ("start" forward, "end" back,
-      "center" stays).
+      "center" stays). A history or restart file ignores it.
     - **Neither**: the stamps are kept as written. An averages file then warns that
       nothing says where its stamps fall, since a guess can put each record a whole
       window late.
@@ -345,27 +391,14 @@ def _record_times(
     centered = {STAMP_ATTR: "center"}
     begin_name, end_name = AVG_WINDOW_VARIABLES
     if begin_name in ds.variables and end_name in ds.variables:
-        begin = np.asarray(ds[begin_name].values, dtype="float64")
-        end = np.asarray(ds[end_name].values, dtype="float64")
-        windowed = (
-            np.isfinite(begin)
-            & np.isfinite(end)
-            & (np.abs(begin) < _WINDOW_FILL_FLOOR)
-            & (np.abs(end) < _WINDOW_FILL_FLOOR)
-            & (begin <= end)
-        )
-        if windowed.all():
-            return decode_relative_time(begin + (end - begin) / 2, per, epoch), centered
-        if not windowed.any():
+        windows = record_windows(ds, per, epoch)
+        if windows is None:
             return stamps, {}
-        raise ValueError(
-            f"{int((~windowed).sum())} of the {windowed.size} records have no averaging "
-            f"window in {begin_name}/{end_name} (a fill value, or a begin after the "
-            "end) and the rest have one: the source mixes averaged and instantaneous "
-            "records, as output from runs with different averaging settings would. "
-            "Make one catalog entry for each."
-        )
+        begin, end = windows
+        return begin + (end - begin) // 2, centered
 
+    if _file_type_says(ds, "history") or _file_type_says(ds, "restart"):
+        return stamps, {}
     declared = meta.get(TIME_STAMP_KEY)
     if declared is None:
         if _says_averaged(ds):
@@ -850,7 +883,7 @@ def _stamp_time_semantics(ds: xr.Dataset, meta: dict[str, Any]) -> xr.Dataset:
     raises there), so it holds snapshots. The window variables themselves are left
     alone.
     """
-    kind = str(ds.attrs.get("type", "")).casefold()
+    averages, history = _file_type_says(ds, "average"), _file_type_says(ds, "history")
     tdim = meta.get("time_dim", "time")
     time = ds.coords.get("time")
     if time is not None and STAMP_ATTR in time.attrs:
@@ -866,13 +899,9 @@ def _stamp_time_semantics(ds: xr.Dataset, meta: dict[str, Any]) -> xr.Dataset:
             continue
         if "cell_methods" in da.attrs or name in AVG_WINDOW_VARIABLES:
             continue
-        if (
-            str(da.attrs.get("long_name", "")).startswith("avg_")
-            or "average" in kind
-            or records == "mean"
-        ):
+        if _named_average(da) or averages or records == "mean":
             methods = "time: mean"
-        elif "history" in kind or records == "point":
+        elif history or records == "point":
             methods = "time: point"
         else:
             continue
