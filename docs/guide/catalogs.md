@@ -195,6 +195,27 @@ those with `keep="latest-per-file"`. It is safe to point at a run still writing 
 a file that fails to open is skipped with a warning. See [kerchunk](kerchunk.md) for
 remote files, chunk sizes and read speed.
 
+### Averaged ROMS output
+
+A record of averaged output (`_avg`, `_bgc_avg`, `_cdr`) is read at the middle of its
+averaging window: a daily mean of 1 January is stamped 1 January 12:00, whatever time
+the model wrote it with, and run health, `select=` and time matching all see that time.
+ucla-roms 0.16.0 and later write each record's window (`avg_begin_time`,
+`avg_end_time`), and the window is read from the file. A `_cdr` file written without
+averaging leaves the window empty and is read as snapshots.
+
+Older output has no window, so declare where its stamps fall with `time_stamp`:
+`"end"` for `_bgc_avg` and `_cdr` (ucla-roms stamps them at the window end),
+`"center"` for physics `_avg`, or `"start"`. Each record then moves to the middle by
+half the record spacing:
+
+```python
+build.add_source(cat, "old_bgc", "refs/old_bgc.parquet", time_stamp="end")
+```
+
+Averaged output with neither a window nor `time_stamp` keeps the times it was written
+with, and reading it warns.
+
 ### Keep a model run's catalog current
 
 `build.ensure_catalog` builds a run's catalog the first time and rebuilds it only when the

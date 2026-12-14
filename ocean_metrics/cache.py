@@ -136,6 +136,16 @@ __all__ = [
 #: no definition (``""``, a source that is not a catalog entry) is still valid, but it
 #: never collides with a fingerprinted one.
 #:
+#: **10** -- the times of ROMS averaged output moved under an otherwise identical key.
+#: A record is now stamped at the middle of its averaging window (from the file's
+#: ``avg_begin_time``/``avg_end_time``, or the entry's ``time_stamp``), not at the time
+#: ucla-roms wrote it with: a ``_bgc_avg`` or ``_cdr`` record had been one window late,
+#: and a physics ``_avg`` record moves by half a model step. A time in seconds is now
+#: rounded, not truncated, and read from the epoch the coordinate states when the entry
+#: names none. A lane or comparison cached before this holds the old times, and a
+#: stale hit would keep them. (The ``health`` cache needs no bump: each step's key
+#: holds its time, so a moved step misses on its own.)
+#:
 #: Per-calculator ``version=`` (:func:`ocean_metrics.operators.register_calculator`) is
 #: how a calculator's formula changes re-key only the specs that use it: a version above
 #: 1 is added to the key (:func:`_with_calculators`), version 1 adds nothing, so 9 was
@@ -151,7 +161,7 @@ __all__ = [
 #: cache hit for exactly this shape on the way out (see
 #: ``_is_stale_positionless_station`` there) and discards only an entry that
 #: actually lacks a position, recomputing and overwriting just that one.
-_FORMAT_VERSION = 9
+_FORMAT_VERSION = 10
 
 #: Zarr stores variables in its own (alphabetical) order, so a round trip would
 #: otherwise hand back ``coverage, difference, reference, test`` where the pipeline
