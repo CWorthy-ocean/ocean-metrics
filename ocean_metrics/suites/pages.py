@@ -86,12 +86,15 @@ from ocean_metrics.plot.spec import UnusableOptions
 from ocean_metrics.table import _collapse_range
 
 __all__ = [
+    "CHECK_KINDS",
     "COMPARE_DRAWS",
     "STEP_REGISTRY",
     "MetricRecord",
     "PageSkipped",
     "build",
+    "check_key",
     "expand",
+    "page_unevaluated",
     "self_check_page",
     "self_check_problem",
 ]
@@ -2612,30 +2615,69 @@ def _distinct_labels(records: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+#: The page kinds whose pages judge something: each adds check records to the run (see
+#: :func:`check_key`), and a suite with none of them has no verdict.
+CHECK_KINDS = ("health", "rivers", "inputs")
+
+
+def check_key(page: ExpandedPage) -> tuple:
+    """Return the key under which a page's check records are kept for the run.
+
+    Pages that share one diagnostic object (:func:`_diagnostic_object`) share the key,
+    so a scan's records are counted once however many of its figures are drawn.
+    """
+    import json
+
+    kwargs = page.kwargs
+    return (
+        page.kind,
+        json.dumps(kwargs.get("sources", kwargs.get("source")), default=str),
+        json.dumps([kwargs.get("time"), kwargs.get("max_steps")], default=str),
+        page.cache,
+    )
+
+
+def page_unevaluated(page: ExpandedPage, reason: str) -> Any:
+    """Return the check record of a check page that judged nothing: ``unevaluated``."""
+    from ocean_metrics.checks import UNEVALUATED, CheckRecord
+
+    kwargs = page.kwargs
+    source = kwargs.get("source", kwargs.get("sources"))
+    if isinstance(source, list):  # an inputs: page's {name, label, vars} mappings
+        source = ", ".join(s["name"] if isinstance(s, dict) else str(s) for s in source)
+    return CheckRecord(
+        id=f"{page.kind}.page",
+        source=str(source) if source is not None else "",
+        quantity="(all)",
+        where={"page": page.title},
+        level=UNEVALUATED,
+        message=f"page {page.title!r} judged nothing: {reason}",
+    )
+
+
 def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
     """Return the diagnostic object a ``health:``/``rivers:``/``inputs:`` page uses.
 
     Computed on the first page that needs it and shared by every later page with the
     same kind, source, time window and cache flag -- the object holds the expensive
     read, a page only picks which figures of it to draw. The shared state is
-    ``run_context`` (``{"joins": ..., "objects": {...}}``, owned by the runner):
-    ``joins`` is the list of job-segment start dates handed to
+    ``run_context`` (``{"joins": ..., "objects": {...}, "checks": {...}}``, owned by
+    the runner): ``joins`` is the list of job-segment start dates handed to
     :func:`ocean_metrics.run_health.health`, or a no-argument callable returning it,
     called at most once and only when a health page is built. A failed computation is
     remembered too, so each page of a broken source fails at once instead of repeating
     the read.
-    """
-    import json
 
+    The object's check records (its ``checks()``) go into ``run_context["checks"]``
+    under :func:`check_key` when it is first computed, before any figure is drawn, so
+    a figure that fails to draw loses no records; a computation that fails leaves one
+    ``unevaluated`` record there instead.
+    """
     ctx = run_context if run_context is not None else {"joins": None, "objects": {}}
     objects = ctx.setdefault("objects", {})
+    records = ctx.setdefault("checks", {})
     kwargs = page.kwargs
-    key = (
-        page.kind,
-        json.dumps(kwargs.get("sources", kwargs.get("source")), default=str),
-        json.dumps([kwargs.get("time"), kwargs.get("max_steps")], default=str),
-        page.cache,
-    )
+    key = check_key(page)
     if key not in objects:
         try:
             if page.kind == "inputs":
@@ -2665,6 +2707,17 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
                 objects[key] = rivers(kwargs["source"], time=kwargs.get("time"))
         except Exception as exc:
             objects[key] = exc
+            records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]
+        else:
+            try:
+                records[key] = list(objects[key].checks())
+            except Exception as exc:  # a bug in checks() must not cost the figures
+                warnings.warn(
+                    f"page {page.title!r}: no check records ({type(exc).__name__}: "
+                    f"{exc})",
+                    stacklevel=2,
+                )
+                records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]
     obj = objects[key]
     if isinstance(obj, Exception):
         raise obj

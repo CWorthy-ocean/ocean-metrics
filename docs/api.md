@@ -149,6 +149,23 @@ Diagnostics for model runs and the input files that drove them.
    ~ocean_metrics.input_integrity.InputHealth
 ```
 
+## Checks and the verdict
+
+Check records, their levels and the verdict of a run ({doc}`guide/checks`). Import the
+module: `from ocean_metrics import checks`.
+
+```{eval-rst}
+.. autosummary::
+   :toctree: generated
+   :nosignatures:
+
+   ~ocean_metrics.checks.CheckRecord
+   ~ocean_metrics.checks.verdict
+   ~ocean_metrics.checks.judge
+   ~ocean_metrics.checks.describe
+   ~ocean_metrics.checks.write
+```
+
 ## Plots and summaries
 
 ```{eval-rst}

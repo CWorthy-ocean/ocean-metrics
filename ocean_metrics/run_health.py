@@ -73,6 +73,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ocean_metrics.checks import UNEVALUATED, CheckRecord, builtin
 from ocean_metrics.config import HEALTH_DRAWS
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.units import display
@@ -211,6 +212,19 @@ SEGMENT_NOTE = "Shaded bands alternate at each job of the run."
 
 #: Said of a step whose two restarts a job starts between.
 JOIN_NOTE = " (at a job join)"
+
+#: The check record (:meth:`RunHealth.checks`) each kind of problem is: NaN and an
+#: all-NaN field are both non-finite values, negative and out-of-bounds both a range.
+_CHECK_OF_KIND = {
+    "nonfinite": "health.nonfinite",
+    "all_nan": "health.nonfinite",
+    "negative": "health.range",
+    "out_of_bounds": "health.range",
+    "copy": "health.copy",
+    "all_zero": "health.all_zero",
+    "step": "health.step",
+    "repeat": "health.repeat",
+}
 
 #: Severity order of :meth:`RunHealth.problems` kinds, most severe first.
 _SEVERITY = (
@@ -1186,7 +1200,9 @@ class RunHealth:
         self.test_mode = test_mode
         self._adjacent = adjacent  # per neighboring pair of steps; None = all adjacent
         self._problems: list[dict] | None = None
+        self._checks: list[CheckRecord] | None = None
         self._jump_table: pd.DataFrame | None = None
+        self._step_checked: list[str] = []
 
     def __repr__(self) -> str:
         t = self._times()
@@ -1378,12 +1394,21 @@ class RunHealth:
             self._jump_table = self._find_jumps()
         return self._jump_table
 
+    def _step_names(self) -> list[str]:
+        """Return the series looked at for sudden steps (not the living pools)."""
+        return [
+            *(v for v in self._inventories() if not _LIVING.fullmatch(v)),
+            *(v for v in self._derived() if v in ("KE", "O2_lt60", "O2_lt20")),
+        ]
+
     def _find_jumps(self) -> pd.DataFrame:
         times = self._times()
         adjacent = self._pair_adjacent(times)
         days = np.asarray((times[1:] - times[:-1]) / pd.Timedelta(days=1), dtype=float)
         usable = adjacent & (days > 0)
         rows = []
+        # the series that had enough adjacent pairs to be judged (see checks())
+        self._step_checked: list[str] = []
         if usable.sum() < _JUMP_MIN_PAIRS:
             return pd.DataFrame(
                 columns=[
@@ -1395,11 +1420,7 @@ class RunHealth:
                     "at_join",
                 ]
             )
-        names = [
-            *(v for v in self._inventories() if not _LIVING.fullmatch(v)),
-            *(v for v in self._derived() if v in ("KE", "O2_lt60", "O2_lt20")),
-        ]
-        for variable in names:
+        for variable in self._step_names():
             v = self._series(variable).reindex(times).to_numpy(dtype=float)
             delta = v[1:] - v[:-1]
             with np.errstate(divide="ignore", invalid="ignore"):
@@ -1407,6 +1428,7 @@ class RunHealth:
             ok = usable & np.isfinite(rate)
             if ok.sum() < _JUMP_MIN_PAIRS:
                 continue
+            self._step_checked.append(variable)
             median = float(np.median(rate[ok]))
             for j in np.flatnonzero(ok):
                 big = abs(delta[j]) > _JUMP_MIN_FRACTION * abs(v[j])
@@ -1637,6 +1659,163 @@ class RunHealth:
                         "restarts": int(part.sum()),
                         "magnitude": float(part.sum()),
                     }
+                )
+        return out
+
+    # ---- check records ------------------------------------------------------------
+
+    def checks(self) -> list[CheckRecord]:
+        r"""Return what the scan judged, as :class:`~ocean_metrics.checks.CheckRecord`\ s.
+
+        One record per :meth:`problems` entry, at its check's level
+        (:data:`~ocean_metrics.checks.BUILTIN_LEVELS`), and a ``pass`` record for each
+        check and variable that found nothing, so "checked and fine" is never confused
+        with "not checked": ``health.nonfinite``, ``health.range``, ``health.copy``,
+        ``health.all_zero`` and ``health.repeat`` for every scanned variable, and
+        ``health.step`` for every series looked at for sudden steps. A series with too
+        few adjacent restarts to judge a step is ``unevaluated``. ``when`` is the window
+        scanned; the worst step's time (and, for a range, the extreme's place) is in
+        ``where``.
+        """
+        if self._checks is None:
+            self._checks = self._make_checks()
+        return list(self._checks)
+
+    def _make_checks(self) -> list[CheckRecord]:
+        t = self._times()
+        when = None
+        if len(t):
+            when = _day(t[0]) if len(t) == 1 else f"{_day(t[0])}/{_day(t[-1])}"
+        found: dict[tuple[str, str], list[dict]] = {}
+        for p in self.problems():
+            found.setdefault((_CHECK_OF_KIND[p["kind"]], p["variable"]), []).append(p)
+
+        def record(check, variable, *, hit, message, value=None, where=None):
+            return builtin(
+                check,
+                found=hit,
+                source=self.source,
+                quantity=variable,
+                value=value,
+                where=where,
+                when=when,
+                message=message,
+            )
+
+        out: list[CheckRecord] = []
+        for row in self.table().itertuples(index=False):
+            v = row.variable
+            # where the range's worst extreme is: the minimum unless only the
+            # maximum is out of bounds
+            low_side = bool(_out_of_bounds(v, row.min, np.inf)) or not bool(
+                _out_of_bounds(v, row.max, np.inf)
+            )
+            extreme = "min" if low_side else "max"
+            place = {
+                "lon": getattr(row, f"{extreme}_lon"),
+                "lat": getattr(row, f"{extreme}_lat"),
+                "depth": getattr(row, f"{extreme}_depth"),
+            }
+            bound = _bound_text(v)
+            passes = {
+                "health.nonfinite": (0.0, f"{v} has no NaN or Inf ocean cells."),
+                "health.range": (
+                    row.worst_pct_bad,
+                    f"{v} is within its bounds ({bound}) in every ocean cell."
+                    if not row.worst_pct_bad
+                    else f"{v} is outside its bounds ({bound}) in "
+                    f"{format_value(row.worst_pct_bad)}% of ocean cells at worst, "
+                    f"under the {format_value(_PROBLEM_PCT)}% reported.",
+                ),
+                "health.copy": (0.0, f"{v} is not identical to another variable."),
+                "health.all_zero": (0.0, f"{v} is nonzero in every restart."),
+                "health.repeat": (
+                    0.0,
+                    f"{v} is never identical to the previous restart.",
+                ),
+            }
+            no_value = row.all_nan_steps == row.n_steps
+            for check, (value, message) in passes.items():
+                hits = found.pop((check, v), [])
+                for p in hits:
+                    where = {"time": p.get("time")}
+                    if check == "health.range":
+                        where.update(place)
+                    out.append(
+                        record(
+                            check,
+                            v,
+                            hit=True,
+                            message=p["message"],
+                            value=_problem_value(p),
+                            where=where,
+                        )
+                    )
+                if hits:
+                    continue
+                if no_value:  # a field with no finite value cannot be judged
+                    out.append(
+                        record(
+                            check,
+                            v,
+                            hit=False,
+                            message=f"{v} has no finite value, so it was not checked.",
+                        ).model_copy(update={"level": UNEVALUATED})
+                    )
+                else:
+                    out.append(
+                        record(check, v, hit=False, message=message, value=value)
+                    )
+        self._jumps()  # finds which series could be judged
+        for v in self._step_names():
+            hits = found.pop(("health.step", v), [])
+            for p in hits:
+                out.append(
+                    record(
+                        "health.step",
+                        v,
+                        hit=True,
+                        message=p["message"],
+                        value=_problem_value(p),
+                        where={"time": p["time"], "previous": p["previous"]},
+                    )
+                )
+            if hits:
+                continue
+            if v in self._step_checked:
+                out.append(
+                    record(
+                        "health.step",
+                        v,
+                        hit=False,
+                        message=f"{v} has no sudden step between adjacent restarts.",
+                    )
+                )
+            else:
+                out.append(
+                    record(
+                        "health.step",
+                        v,
+                        hit=False,
+                        message=(
+                            f"{v} has fewer than {_JUMP_MIN_PAIRS} pairs of adjacent "
+                            "restarts with a value, too few to tell a sudden step "
+                            "from its ordinary rate."
+                        ),
+                    ).model_copy(update={"level": UNEVALUATED})
+                )
+        # what is left: a whole restart repeated ("(all)")
+        for (check, v), hits in found.items():
+            for p in hits:
+                out.append(
+                    record(
+                        check,
+                        v,
+                        hit=True,
+                        message=p["message"],
+                        value=_problem_value(p),
+                        where={"time": p.get("time")},
+                    )
                 )
         return out
 
@@ -2221,6 +2400,17 @@ class RunHealth:
 
 # --------------------------------------------------------------------------------------
 # Tables and text
+
+
+def _problem_value(p: dict) -> float | None:
+    """Return the number a problem's check record judges: its count, share or ratio.
+
+    A step whose series is otherwise flat has no finite ratio: ``None``.
+    """
+    for key in ("count", "worst_pct", "ratio", "share_pct", "restarts"):
+        if key in p:
+            return p[key]
+    return None
 
 
 def _bound_text(variable: str) -> str:

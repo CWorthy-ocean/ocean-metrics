@@ -249,6 +249,24 @@ def test_a_zero_field_a_constant_one_and_a_repeated_step_are_flagged(surface):
     assert _row(surface, "swrad")["flags"] == ""
 
 
+def test_check_records_judge_each_finding_and_pass_the_rest(surface):
+    records = surface.checks()
+    by = {(r.id, r.quantity): r for r in records}
+    assert by["inputs.all_zero", "lwrad"].level == "report"
+    constant = by["inputs.constant", "vwnd"]
+    assert constant.level == "info"  # a fixed forcing can be right
+    repeat = by["inputs.repeat", "uwnd"]
+    assert repeat.level == "report" and repeat.value == 1
+    rain = by["inputs.range", "rain"]
+    assert rain.source == "surf"
+    assert rain.when == "2011-01-01 00:00/2011-01-01 05:00"
+    # every check of every variable is on record; an ordinary field passes them all
+    for check in ("nonfinite", "range", "copy", "all_zero", "constant", "repeat"):
+        assert by[f"inputs.{check}", "swrad"].level == "pass"
+    hits = [r for r in records if r.level != "pass"]
+    assert len(hits) == len(surface.problems())
+
+
 def test_mean_and_std_are_over_ocean_cells_and_steps(surface):
     steps = surface.steps
     qair = steps[steps["variable"] == "qair"]

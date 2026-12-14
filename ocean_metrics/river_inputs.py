@@ -54,6 +54,7 @@ from typing import Any
 
 import numpy as np
 
+from ocean_metrics.checks import CheckRecord, builtin
 from ocean_metrics.config import RIVER_DRAWS
 from ocean_metrics.plot._geo_labels import format_lat, format_lon
 from ocean_metrics.plot._numbers import format_value
@@ -112,6 +113,17 @@ RIVER_BOUNDS: dict[str, tuple[float, float]] = {
     "DOPr": (0.0, 20.0),
 }
 _DEFAULT_BOUND = (0.0, math.inf)
+
+#: The check record (:meth:`RiverInputs.checks`) each kind of problem is.
+_CHECK_OF_KIND = {
+    "negative_discharge": "rivers.discharge",
+    "nan_discharge": "rivers.nonfinite",
+    "flow_without_mouth": "rivers.placement",
+    "nan": "rivers.nonfinite",
+    "below_bound": "rivers.range",
+    "above_bound": "rivers.range",
+    "identical_tracers": "rivers.identical",
+}
 
 #: The tracers the extremes table lists (those the file has, in this order).
 MAIN_TRACERS = (
@@ -903,6 +915,77 @@ class RiverInputs:
                     "n_rivers": int(self.active.sum()),
                 }
             )
+        return out
+
+    def checks(self) -> list[CheckRecord]:
+        r"""Return what was judged, as :class:`~ocean_metrics.checks.CheckRecord`\ s.
+
+        One record per :meth:`problems` entry, at its check's level
+        (:data:`~ocean_metrics.checks.BUILTIN_LEVELS`), and a ``pass`` record for each
+        check that found nothing: ``rivers.discharge`` and ``rivers.nonfinite`` of
+        ``river_volume``, ``rivers.placement`` of ``river_index``, and
+        ``rivers.nonfinite``, ``rivers.range`` and ``rivers.identical`` of every
+        tracer. ``when`` is the file's whole time span: the scans read every step.
+        """
+        when = None
+        if self.times is not None and len(self.times):
+            first, last = self._date(0), self._date(len(self.times) - 1)
+            when = first if first == last else f"{first}/{last}"
+        found: dict[tuple[str, str], list[dict]] = {}
+        for p in self.problems():
+            found.setdefault((_CHECK_OF_KIND[p["kind"]], p["variable"]), []).append(p)
+        expected = [
+            ("rivers.discharge", "river_volume", "No negative discharge."),
+            ("rivers.nonfinite", "river_volume", "No missing (NaN) discharge."),
+            (
+                "rivers.placement",
+                "river_index",
+                "Every river with discharge has a grid cell of its own.",
+            ),
+        ]
+        for k, name in enumerate(self.tracers):
+            lower, upper = _bound(name)
+            expected += [
+                ("rivers.nonfinite", name, f"{name}: no missing (NaN) values."),
+                (
+                    "rivers.range",
+                    name,
+                    f"{name}: every active river within {lower:g} to {upper:g} "
+                    f"{self.units[k]}.",
+                ),
+                ("rivers.identical", name, f"{name}: not equal to another tracer."),
+            ]
+        out: list[CheckRecord] = []
+
+        def hit(check: str, quantity: str, p: dict) -> CheckRecord:
+            return builtin(
+                check,
+                found=True,
+                source=self.source,
+                quantity=quantity,
+                value=float(p["count"]),
+                when=when,
+                message=p["message"],
+            )
+
+        for check, quantity, message in expected:
+            hits = found.pop((check, quantity), [])
+            out.extend(hit(check, quantity, p) for p in hits)
+            if not hits:
+                out.append(
+                    builtin(
+                        check,
+                        found=False,
+                        source=self.source,
+                        quantity=quantity,
+                        value=0.0,
+                        when=when,
+                        message=message,
+                    )
+                )
+        # a tracer named twice in the file: its second set of problems
+        for (check, quantity), hits in found.items():
+            out.extend(hit(check, quantity, p) for p in hits)
         return out
 
     # -- figures ---------------------------------------------------------------

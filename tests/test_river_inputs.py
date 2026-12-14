@@ -251,6 +251,23 @@ def test_rivers_are_classified_by_mouth_and_flow(inputs, river_files):
     assert [r["river"] for r in cls["largest"]] == [NAMES[NO_MOUTH]]
 
 
+def test_check_records_judge_each_problem_and_pass_the_rest(inputs):
+    records = inputs.checks()
+    by = {}
+    for r in records:
+        by.setdefault((r.id, r.quantity), []).append(r)
+    no3 = by["rivers.range", "NO3"]
+    assert [r.level for r in no3] == ["report"] and no3[0].value == 1
+    assert by["rivers.discharge", "river_volume"][0].level == "report"
+    assert by["rivers.placement", "river_index"][0].level == "report"
+    for name in inputs.tracers:  # every tracer is on record for each of its checks
+        for check in ("rivers.nonfinite", "rivers.range", "rivers.identical"):
+            assert (check, name) in by
+    hits = [r for r in records if r.level != "pass"]
+    assert len(hits) == len(inputs.problems())
+    assert {r.source for r in records} == {inputs.source}
+
+
 def test_planted_values_are_problems(inputs):
     by = {(p["kind"], p["variable"]): p for p in inputs.problems()}
     assert by["below_bound", "NO3"]["count"] == 1

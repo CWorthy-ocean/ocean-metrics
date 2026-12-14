@@ -152,7 +152,9 @@ Three guardrails catch a bug before hours of compute. They are meant to be used 
 The run ends with a list of every page that was skipped or failed, with the reason, its
 time and peak memory (also in `run.log` and `manifest.json`). Exit codes: `0` every page
 drew, `3` some pages skipped or flagged, `4` a page failed or the self-check found a
-bug, `1` nothing drew, `2` a schema or usage error.
+bug, `1` nothing drew, `2` a schema or usage error. The exit code says whether the
+pages drew, not what the checks found: that is the verdict in `checks.json` (see
+[Checks and the verdict](checks.md)).
 
 ## Output
 
@@ -162,6 +164,7 @@ bug, `1` nothing drew, `2` a schema or usage error.
     figures/NN_<title>.png
     metrics/<name>.csv  one row per comparison (and one CSV per table page)
     manifest.json       the expanded pages, each page's outcome, time and peak memory
+    checks.json         the verdict and every check record of the health, rivers and inputs pages
     run.log             everything printed, with tracebacks of skipped pages
     suite.yaml          a copy of the suite
     refs/, run_info/    the model reference and C-Star files the report was drawn from
@@ -333,7 +336,9 @@ the run's dates with `window: run`.
 - `inputs:` tabulates every variable of the input files (`om.input_health`): range and
   where it occurs, values out of range, flags such as `all zero` or `copy of X`.
 
-Pages with the same source and time share one scan. The tables are also written as CSVs.
+Pages with the same source and time share one scan. The tables are also written as CSVs,
+and each scan's check records go into `checks.json` once ([Checks and the
+verdict](checks.md)).
 
 #### The `section:` page
 

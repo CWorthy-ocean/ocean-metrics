@@ -8,6 +8,8 @@ Three functions check a ROMS run without any observations. They answer "is this 
 | the river forcing | `om.rivers(source)` | a roms-tools river-forcing file |
 | every input file of a run | `om.input_health([...])` | initial conditions, boundaries, surface forcing, restoring files |
 
+Each also returns its findings as check records with a level (`pass`, `report`, `stop`, ...) through `.checks()`, which a suite turns into one verdict: see [Checks and the verdict](checks.md).
+
 The sources are catalog nicknames for your own run's files; the [shipped catalogs](../shipped-catalogs.md) hold observation products only. [Catalogs](catalogs.md) explains how to build them with code, and a suite's `refresh:` block builds them for a C-Star run. In a [suite](suites.md) each is a page kind (`health:`, `rivers:`, `inputs:`), so a whole check runs from YAML.
 
 ## Model output: `om.health`
