@@ -2704,8 +2704,10 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
     Computed on the first page that needs it and shared by every later page with the
     same kind, source, time window and cache flag -- the object holds the expensive
     read, a page only picks which figures of it to draw. The shared state is
-    ``run_context`` (``{"joins": ..., "objects": {...}, "checks": {...}}``, owned by
-    the runner): ``joins`` is the list of job-segment start dates handed to
+    ``run_context`` (``{"joins": ..., "objects": {...}, "checks": {...}, "limits":
+    ...}``, owned by the runner): ``limits`` are the run's
+    (:class:`ocean_metrics.limits.Limits`, ``None`` for the defaults), handed to each
+    check; ``joins`` is the list of job-segment start dates handed to
     :func:`ocean_metrics.run_health.health`, or a no-argument callable returning it,
     called at most once and only when a health page is built. A failed computation is
     remembered too, so each page of a broken source fails at once instead of repeating
@@ -2731,6 +2733,7 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
                     time=kwargs.get("time"),
                     max_steps=kwargs.get("max_steps"),
                     cache=page.cache,
+                    limits=ctx.get("limits"),
                 )
             elif page.kind == "health":
                 from ocean_metrics.run_health import health
@@ -2743,11 +2746,14 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
                     time=kwargs.get("time"),
                     joins=joins,
                     cache=page.cache,
+                    limits=ctx.get("limits"),
                 )
             else:
                 from ocean_metrics.river_inputs import rivers
 
-                objects[key] = rivers(kwargs["source"], time=kwargs.get("time"))
+                objects[key] = rivers(
+                    kwargs["source"], time=kwargs.get("time"), limits=ctx.get("limits")
+                )
         except Exception as exc:
             objects[key] = exc
             records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]

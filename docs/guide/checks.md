@@ -53,7 +53,8 @@ The verdict is the worst level of all records, in the order `pass`, `info`, `rep
 `unevaluated`, `stop`. A check that could not say anything is never a pass, and never
 stops a run by itself.
 
-The built-in levels:
+Which level a finding gets is decided by the [limits](#limits), never by the code.
+The shipped defaults give:
 
 - **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
 - **`info`:** an input field that is constant at every cell and step.
@@ -120,7 +121,6 @@ def hotspots(log: str, band: int = 10) -> list[CheckRecord]:
             source=log,
             quantity="cfl_hotspot_cells",
             value=len(cells),
-            level="report" if cells else "pass",
             message=f"{len(cells)} cell(s) within {band} cells of an open boundary "
             "with CFL > 1 in at least 5 steps",
         )
@@ -128,10 +128,25 @@ def hotspots(log: str, band: int = 10) -> list[CheckRecord]:
 ```
 
 Give each record the `id` of your check, what it read as `source`, and the number it
-judged as `value`. Return one record per thing judged, including the ones that pass.
-A value that is NaN is never a pass: the record becomes `unevaluated`.
+measured as `value`, and leave its level to the limits (step 2). Return one record per
+thing measured, including the ones that will pass. A value that is NaN is never a pass:
+the record becomes `unevaluated`. A function may set `level=` itself for a finding with
+no number; a limits entry for its `id` still overrides it.
 
-**2. Make the module importable.** Install your project's checks into the environment,
+**2. Add its limit** to your site's limits file, under `checks:` and the record's `id`:
+
+```yaml
+checks:
+  halifax.cfl_hotspots:
+    report: {above: 0}
+    stop: {above: 5}
+    basis: "D35: a CFL hotspot near an open boundary grows into a blow-up."
+```
+
+A record with no level and no limit is `unevaluated`, so a check never passes by
+default.
+
+**3. Make the module importable.** Install your project's checks into the environment,
 or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or the
 workflow that runs the suite). Each run imports a check run from a folder afresh, with
 every module of its top-level package, so an edited check (or helper beside it) is the
@@ -140,9 +155,10 @@ environment, or a package the program running the suite had imported itself, is
 imported once per process. `checks.json` records each check's file and
 its sha256.
 
-**3. Add a page** to the suite:
+**4. Add a page** to the suite, and point it at the limits file:
 
 ```yaml
+limits: halifax-limits.yaml
 defaults:
   logs: /runs/halifax/tasks/child-03/logs
 
@@ -169,3 +185,65 @@ an `unevaluated` one, and the check's other records stand.
 
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
+
+## Limits
+
+Every number a check judges is judged against a limit read from a YAML file, never one
+written in the code. ocean-metrics ships its defaults
+([`limits.yaml`](https://github.com/CWorthy-ocean/ocean-metrics/blob/main/ocean_metrics/limits.yaml));
+a suite's `limits:` key names your site's file, whose entries replace the defaults of
+the same name. The path is absolute or relative to the suite file.
+
+A limits file has three sections:
+
+| Section | Keyed by | Judges |
+|---|---|---|
+| `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, `*` for any other | the value of every ocean cell |
+| `rivers` | tracer of the river forcing; `*` for any other | the values river water carries |
+| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`) | the `value` of a check's record |
+
+Each entry has `info`, `report` and `stop` rules (one rule, or a list) and a `basis`,
+the reason for its numbers, which every record judged by it carries. A rule says
+which values are outside it: `below`, `above`, or both. The level is the most severe one
+whose rule is broken.
+
+In `ranges`, a rule is applied to every ocean cell. Two more keys say how:
+
+- `share_pct`: how much of the cells (percent) may be outside at a step before the rule applies. The defaults report a range broken in more than 0.1% of the cells, so a tracer that dips just below zero in a few cells is not reported. Without it, one cell is enough.
+- `where`: which cells the rule counts, by the depth of the bottom: `bottom_deeper_than` or `bottom_shallower_than`, in meters.
+
+Halifax's rule (D41), "temperature below -2 °C stops the run, except in cells shallower
+than 20 m, where it is reported unless below -3 °C":
+
+```yaml
+ranges:
+  temp:
+    report: {below: -2.0, above: 25.0}
+    stop:
+      - {below: -2.0, where: {bottom_deeper_than: 20}}
+      - {below: -3.0}
+      - {above: 25.0}
+    basis: "D41: shelf water near freezing; daily means in shallow cells may dip below -2 C."
+```
+
+A cell at -2.1 °C over 25 m of water stops; the same over 15 m is reported; -3.1 °C
+stops anywhere.
+
+From Python, pass limits to a check with `limits=`:
+
+```python
+import ocean_metrics as om
+from ocean_metrics import limits
+
+site = limits.load("halifax-limits.yaml")   # the defaults, with this file over them
+h = om.health("my_run", limits=site)
+```
+
+A run copies the limits in force into its report folder as `limits.yaml`, and
+`manifest.json` and `checks.json` record the site file and the sha256 of it and of the
+shipped defaults, so a verdict can always be traced to the numbers that gave it.
+
+**Changing a limit rescans what it counts.** The scans' cached counts are keyed by the
+rules they counted against, so a changed `ranges:` rule recounts the steps it covers on
+the next run, and a changed `checks:` rule only rejudges. That is the way back after a
+`stop`: change the limit (with its basis), and run the check again.

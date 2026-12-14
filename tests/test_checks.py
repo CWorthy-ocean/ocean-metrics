@@ -201,7 +201,8 @@ def test_nan_in_the_output_stops_and_names_its_worst_restart():
     assert r.level == "stop"
     assert r.value == 7
     assert r.where == {"time": "2012-01-15"}
-    assert r.limit["level"] == "stop" and r.limit["basis"]
+    assert r.limit["section"] == "checks" and r.limit["name"] == "health.nonfinite"
+    assert r.limit["basis"] and r.limit["from"] == "default"
 
 
 def test_a_negative_concentration_reports_with_its_share_and_place():
@@ -209,6 +210,8 @@ def test_a_negative_concentration_reports_with_its_share_and_place():
     r = _by(h.checks(), "health.range", "NO3")
     assert r.level == "report"
     assert r.value == pytest.approx(2.0)  # 20 of 1000 ocean cells, in percent
+    assert r.limit["section"] == "ranges" and r.limit["name"] == "*"
+    assert r.limit["from"] == "default" and r.limit["basis"]
     assert r.where == {"time": "2012-01-08", "lon": 238.0, "lat": 41.5, "depth": 16.0}
 
 
@@ -217,7 +220,8 @@ def test_a_share_under_the_threshold_is_a_pass_that_says_so():
     r = _by(h.checks(), "health.range", "NO3")
     assert r.level == "pass"
     assert r.value == pytest.approx(0.1)
-    assert "under the 0.1% reported" in r.message
+    assert "under its report limit" in r.message
+    assert "0.1%" not in r.message.split("at worst")[1]
 
 
 def test_a_field_with_no_finite_value_is_not_passed_on_anything_else():
@@ -276,7 +280,7 @@ def fake_health(monkeypatch):
     by_source = {}
     calls = []
 
-    def health(source, *, time=None, joins=None, cache=True):
+    def health(source, *, time=None, joins=None, cache=True, limits=None):
         calls.append(source)
         if source == "broken":
             raise OSError("cannot read the restarts")
@@ -329,7 +333,8 @@ def test_a_run_writes_checks_json_and_the_verdict_once_per_scan(tmp_path, fake_h
     assert written["verdict"] == "report"
     assert [r["quantity"] for r in written["checks"]] == ["NO3", "temp"]
     manifest = json.loads(result.manifest.read_text())
-    assert manifest["limits"] == {"profile": "built-in", "file": None, "sha256": None}
+    assert manifest["limits"]["file"] is None and manifest["limits"]["sha256"] is None
+    assert manifest["limits"]["default_sha256"]
     assert (result.report_dir / "run.log").read_text().count("verdict: report") == 1
 
 

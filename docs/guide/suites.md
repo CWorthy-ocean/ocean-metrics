@@ -165,6 +165,7 @@ pages drew, not what the checks found: that is the verdict in `checks.json` (see
     metrics/<name>.csv  one row per comparison (and one CSV per table page)
     manifest.json       the expanded pages, each page's outcome, time and peak memory
     checks.json         the verdict and every check record of the health, rivers, inputs and check pages
+    limits.yaml         the limits that judged them
     run.log             everything printed, with tracebacks of skipped pages
     suite.yaml          a copy of the suite
     refs/, run_info/    the model reference and C-Star files the report was drawn from
@@ -186,6 +187,7 @@ The rest of this page is the reference for editing a suite or writing a new one.
 name: mid-run-check              # the report folder's name
 output_dir: /path/to/diagnostics
 cache_dir: /path/to/diagnostics  # optional: where cached results accumulate
+limits: site-limits.yaml         # optional: your site's limits, over the defaults
 catalog_search_paths: [/anvil/projects/.../catalogs]   # observation catalogs; relative = to this file
 timestamped_dir: false           # true: a new report folder per run
 pdf: true                        # false: PNGs only

@@ -26,18 +26,19 @@ import math
 import numbers
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+if TYPE_CHECKING:
+    from ocean_metrics.limits import Limits
+
 __all__ = [
-    "BUILTIN_LEVELS",
     "LEVELS",
     "UNEVALUATED",
     "VERDICT_ORDER",
     "CheckRecord",
     "as_json",
-    "builtin",
     "describe",
     "judge",
     "verdict",
@@ -57,71 +58,6 @@ UNEVALUATED = "unevaluated"
 VERDICT_ORDER = ("pass", "info", "report", UNEVALUATED, "stop")
 
 Level = Literal["pass", "info", "report", "unevaluated", "stop"]
-
-#: The level each built-in check gives what it finds, and the reason for it, by record
-#: ``id``. A check that finds nothing gives ``pass``.
-BUILTIN_LEVELS: dict[str, tuple[str, str]] = {
-    "health.nonfinite": (
-        "stop",
-        "NaN or Inf in an ocean cell of model output means the run has blown up.",
-    ),
-    "health.range": (
-        "report",
-        "More than 0.1% of ocean cells outside the variable's physical bounds (below "
-        "zero for a concentration) at some step.",
-    ),
-    "health.copy": (
-        "report",
-        "A variable identical to another one everywhere: ALK_ALT_CO2 equal to ALK "
-        "means the CDR perturbation never entered.",
-    ),
-    "health.all_zero": ("report", "A variable that is zero in every ocean cell."),
-    "health.step": (
-        "report",
-        "A change between adjacent restarts at least 20 times the series' median rate "
-        "and over 0.1% of its value.",
-    ),
-    "health.repeat": (
-        "report",
-        "A restart identical to the previous one: the same file written twice, or a "
-        "field the model no longer updates.",
-    ),
-    "inputs.nonfinite": (
-        "stop",
-        "NaN or Inf in an ocean cell of an input file reaches the model.",
-    ),
-    "inputs.range": (
-        "report",
-        "More than 0.1% of ocean cells outside the variable's plausible range (below "
-        "zero for a concentration or a flux) at some step.",
-    ),
-    "inputs.copy": ("report", "A variable identical to another one of the file."),
-    "inputs.all_zero": ("report", "A variable that is zero in every ocean cell."),
-    "inputs.constant": (
-        "info",
-        "One value at every ocean cell and step: fine for a fixed forcing such as "
-        "atmospheric CO2, a mistake for most fields.",
-    ),
-    "inputs.repeat": (
-        "report",
-        "A step identical to the previous one: a forcing field that stopped changing.",
-    ),
-    "rivers.nonfinite": (
-        "stop",
-        "A missing (NaN) river discharge or concentration reaches the model.",
-    ),
-    "rivers.discharge": ("report", "A negative river discharge."),
-    "rivers.placement": (
-        "report",
-        "Rivers with discharge but no grid cell of their own in river_index: their "
-        "water may enter elsewhere or not at all.",
-    ),
-    "rivers.range": (
-        "report",
-        "A river concentration outside the tracer's plausible range for river water.",
-    ),
-    "rivers.identical": ("report", "A river tracer equal to another in every river."),
-}
 
 
 class CheckRecord(BaseModel):
@@ -228,42 +164,23 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def builtin(
-    id: str,
-    *,
-    found: bool,
-    source: str,
-    quantity: str,
-    message: str,
-    value: float | None = None,
-    where: dict[str, Any] | None = None,
-    when: str | None = None,
-) -> CheckRecord:
-    """Return a built-in check's record: its :data:`BUILTIN_LEVELS` level, or ``pass``.
+def judge(record: CheckRecord, limits: Limits | None = None) -> CheckRecord:
+    """Return ``record`` with its level, judged by ``limits`` where they have a say.
 
-    ``found`` is whether the check found what it looks for; the limit names the level
-    and its basis either way.
+    A record whose ``id`` has an entry in the limits' ``checks`` section, and whose
+    value is a number, gets that entry's level for it and the entry as its ``limit``,
+    whatever level it came with: the limits file is where a level is decided, so
+    changing it changes the verdict. Any other record keeps its own level; one with
+    none cannot be judged, and is ``unevaluated``.
     """
-    level, basis = BUILTIN_LEVELS[id]
-    return CheckRecord(
-        id=id,
-        source=source,
-        quantity=quantity,
-        value=value,
-        where=where or {},
-        when=when,
-        limit={"level": level, "basis": basis},
-        level=level if found else "pass",
-        message=message,
-    )
-
-
-def judge(record: CheckRecord) -> CheckRecord:
-    """Return ``record`` with a level: its own, or ``unevaluated`` if it has none.
-
-    A record that leaves its level to a limit, with no limit to give one, cannot be
-    judged, and could-not-evaluate is never a pass.
-    """
+    entry = limits.check_for(record.id) if limits is not None else None
+    if entry is not None and record.value is not None:
+        return record.model_copy(
+            update={
+                "level": entry.level(record.value),
+                "limit": limits.describe("checks", record.id),
+            }
+        )
     if record.level is not None:
         return record
     return record.model_copy(

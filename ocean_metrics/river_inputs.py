@@ -7,7 +7,8 @@ not by grid cell: ``river_volume`` is ``(river_time, nriver)`` discharge in m3/s
 :func:`rivers` returns a :class:`RiverInputs` that **never loads ``river_tracer``
 whole**: it reads it in slabs of a few time steps (:data:`SLAB_ELEMENTS` values at a
 time), keeping only what each figure needs -- per-river maxima and minima with the step
-they happened at, counts outside :data:`RIVER_BOUNDS` -- and ``river_volume`` is
+they happened at, counts outside each tracer's report rule in the ``rivers:`` section
+of the limits (:class:`~ocean_metrics.limits.Limits`) -- and ``river_volume`` is
 streamed the same way for the time-mean discharge that ranks the rivers.
 
 Real files are mostly rivers with no water or no grid cell, and the zero-flow ones carry
@@ -54,8 +55,9 @@ from typing import Any
 
 import numpy as np
 
-from ocean_metrics.checks import CheckRecord, builtin
+from ocean_metrics.checks import CheckRecord, judge
 from ocean_metrics.config import RIVER_DRAWS
+from ocean_metrics.limits import Limits, load
 from ocean_metrics.plot._geo_labels import format_lat, format_lon
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.units import display
@@ -71,48 +73,26 @@ __all__ = [
     "rivers",
 ]
 
-#: Plausible ``(lower, upper)`` concentration of a river's water, per tracer name, in
-#: the units the file states (``tracer_unit``: temperature in degC, everything else in
-#: mmol/m3 or the MARBL equivalent). A value outside is *suspicious*, not proven wrong:
-#: the upper bounds are generous (several times what a polluted river carries), so
-#: crossing one means a unit slip or a corrupt value rather than a dirty river.
-#:
-#: * ``temp`` -2.5..40 degC: below freezing-point seawater or hotter than a desert
-#:   river is wrong.
-#: * ``salt`` 0..1: river water is fresh (an estuary mouth is a few PSU, but a river
-#:   *input* above 1 is flagged to be looked at).
-#: * ``ALK`` / ``DIC`` 0..6000 mmol/m3: hard-water rivers reach 3000-4000; seawater
-#:   is ~2300, so 6000 is a unit slip.
-#: * ``DOC`` 0..2000, ``DON`` 0..200, ``DOP`` 0..20 mmol/m3: blackwater rivers carry
-#:   a few hundred to ~1500 mmol/m3 DOC at the extreme.
-#: * ``NO3`` / ``NH4`` 0..500, ``PO4`` 0..50, ``SiO3`` 0..1000, ``Fe`` 0..100, ``Lig``
-#:   0..100, ``O2`` 0..600 mmol/m3: heavily polluted rivers carry ~100-300 nitrate;
-#:   river water is near saturation (~250-450).
-#:
-#: Every concentration of any other tracer is bounded below by zero only. The
-#: ``(0, inf)`` default is :data:`_DEFAULT_BOUND`.
+
+_DEFAULTS = load()
+
+#: ``(lower, upper)`` of the first report rule of each tracer's entry in the ``rivers:``
+#: section of the *shipped* ``limits.yaml`` (``-inf``/``inf``: no bound on that side),
+#: in the units the file states (``tracer_unit``). It mirrors that file and is for
+#: reading: a run judges by the limits it is given (:func:`rivers`' ``limits``), which a
+#: site profile may change, never by this table. A tracer with no entry has
+#: :data:`_DEFAULT_BOUND`.
 RIVER_BOUNDS: dict[str, tuple[float, float]] = {
-    "temp": (-2.5, 40.0),
-    "salt": (0.0, 1.0),
-    "NO3": (0.0, 500.0),
-    "NH4": (0.0, 500.0),
-    "PO4": (0.0, 50.0),
-    "SiO3": (0.0, 1000.0),
-    "Fe": (0.0, 100.0),
-    "Lig": (0.0, 100.0),
-    "O2": (0.0, 600.0),
-    "ALK": (0.0, 6000.0),
-    "ALK_ALT_CO2": (0.0, 6000.0),
-    "DIC": (0.0, 6000.0),
-    "DIC_ALT_CO2": (0.0, 6000.0),
-    "DOC": (0.0, 2000.0),
-    "DOCr": (0.0, 2000.0),
-    "DON": (0.0, 200.0),
-    "DONr": (0.0, 200.0),
-    "DOP": (0.0, 20.0),
-    "DOPr": (0.0, 20.0),
+    name: limit.report_bounds()
+    for name, limit in _DEFAULTS.rivers.items()
+    if name != "*"
 }
-_DEFAULT_BOUND = (0.0, math.inf)
+
+#: The report bound of the shipped ``*`` entry: any tracer not in :data:`RIVER_BOUNDS`.
+_DEFAULT_BOUND = _DEFAULTS.rivers["*"].report_bounds()
+
+#: The levels of a range limit, least severe first.
+_LEVELS = ("pass", "info", "report", "stop")
 
 #: The check record (:meth:`RiverInputs.checks`) each kind of problem is.
 _CHECK_OF_KIND = {
@@ -162,7 +142,7 @@ _WRAP = 105
 _UNIT_GUESS = {"temp": "degC", "salt": "PSU"}
 
 
-def rivers(source: str, *, time=None) -> RiverInputs:
+def rivers(source: str, *, time=None, limits: Limits | None = None) -> RiverInputs:
     """Open the river-forcing entry ``source`` for inspection.
 
     Parameters
@@ -172,6 +152,10 @@ def rivers(source: str, *, time=None) -> RiverInputs:
     time
         The forcing time to show in the histograms: a date string (the nearest time
         step is used) or ``None`` for the first step.
+    limits
+        The :class:`~ocean_metrics.limits.Limits` whose ``rivers:`` entries judge each
+        tracer (:func:`ocean_metrics.limits.load`; ``None``: the shipped defaults). A
+        tracer with no entry of its own is judged by ``*``.
     """
     from ocean_metrics import sources
 
@@ -182,7 +166,9 @@ def rivers(source: str, *, time=None) -> RiverInputs:
             f"{source!r} has no 'river_grid' metadata: catalogue the river file with "
             "ocean_metrics.build.add_river_source(cat, name, files, grid)."
         )
-    return RiverInputs(source, sources.read(source), str(grid), time=time)
+    return RiverInputs(
+        source, sources.read(source), str(grid), time=time, limits=limits
+    )
 
 
 def river_mouths(river_index, river_fraction, lon, lat, ids):
@@ -273,10 +259,6 @@ def _decode_times(ds) -> np.ndarray | None:
 def _wrap(text: str, width: int = _WRAP) -> str:
     """Wrap ``text`` to ``width`` characters a line, so a note stays inside the page."""
     return "\n".join(textwrap.wrap(text, width=width)) if text else ""
-
-
-def _bound(name: str) -> tuple[float, float]:
-    return RIVER_BOUNDS.get(name, _DEFAULT_BOUND)
 
 
 #: Offsets (points from the mark) a map label tries, nearest ring first.
@@ -376,13 +358,19 @@ class RiverInputs:
     Built by :func:`rivers`. Nothing heavy happens until a view is asked for: the
     mouths (grid file and ``river_index``) are found on construction, the discharge
     and the tracer scans on first use, each once.
+
+    ``limits`` are the :class:`~ocean_metrics.limits.Limits` whose ``rivers:`` entries
+    judge each tracer (``None``: the shipped defaults, :func:`ocean_metrics.limits.load`).
     """
 
-    def __init__(self, source: str, ds, grid: str, *, time=None):
+    def __init__(
+        self, source: str, ds, grid: str, *, time=None, limits: Limits | None = None
+    ):
         import pandas as pd
         import xarray as xr
 
         self.source = source
+        self.limits = limits if limits is not None else load()
         self._ds = ds
         for need in ("river_volume", "river_tracer", "river_index", "river_fraction"):
             if need not in ds.variables:
@@ -434,6 +422,26 @@ class RiverInputs:
         self._identical: list[tuple[int, int]] | None = None
 
     # -- reading -----------------------------------------------------------------
+
+    def _bound(self, tracer: str) -> tuple[float, float]:
+        """Return ``(lower, upper)`` of the tracer's first report rule in the limits."""
+        return self.limits.river_for(tracer)[1].report_bounds()
+
+    def _range(self, k: int) -> tuple[str, float, float]:
+        """Return ``(level, lowest, highest)`` of tracer ``k`` over active flowing rivers.
+
+        The level is the more severe of the limit's level for the lowest value and for
+        the highest, so a ``stop`` rule stops on the extreme; ``pass`` when no active
+        river carries a finite value.
+        """
+        scan = self._scan()
+        limit = self.limits.river_for(self.tracers[k])[1]
+        lows, highs = scan["min"][k], scan["max"][k]
+        lows, highs = lows[np.isfinite(lows)], highs[np.isfinite(highs)]
+        lo = float(lows.min()) if lows.size else math.nan
+        hi = float(highs.max()) if highs.size else math.nan
+        levels = [limit.level(x) for x in (lo, hi) if not math.isnan(x)]
+        return max(levels, key=_LEVELS.index, default="pass"), lo, hi
 
     def _slab_steps(self, per_step: int) -> int:
         return max(1, SLAB_ELEMENTS // max(per_step, 1))
@@ -570,8 +578,8 @@ class RiverInputs:
         n_nan = np.zeros(n_tr, dtype=np.int64)
         n_above = np.zeros(n_tr, dtype=np.int64)
         n_below = np.zeros(n_tr, dtype=np.int64)
-        lower = np.array([_bound(t)[0] for t in self.tracers])[None, :, None]
-        upper = np.array([_bound(t)[1] for t in self.tracers])[None, :, None]
+        lower = np.array([self._bound(t)[0] for t in self.tracers])[None, :, None]
+        upper = np.array([self._bound(t)[1] for t in self.tracers])[None, :, None]
         step = self._slab_steps(n_tr * n)
         cols = np.arange(n)[None, :]
         self.n_slabs = 0
@@ -710,7 +718,7 @@ class RiverInputs:
         :data:`MAIN_TRACERS` that is not constant (see :meth:`constant_tracers`: an
         all-zero tracer, or ``salt`` = 1 everywhere, has no extremes), plus
         (``kind == "below bound"``) the lowest values under the tracer's lower bound in
-        :data:`RIVER_BOUNDS`, listed even for a constant tracer so a negative
+        the limits' report rule, listed even for a constant tracer so a negative
         concentration always shows. Only active rivers (see :meth:`classes`) at steps
         where their discharge is positive are considered, so every row has a position.
         Columns:
@@ -757,7 +765,7 @@ class RiverInputs:
                         unit,
                         int(i),
                     )
-            lower = _bound(name)[0]
+            lower = self._bound(name)[0]
             lo = np.where(np.isnan(scan["min"][k]), np.inf, scan["min"][k])
             under = np.flatnonzero(lo < lower)
             for rank, i in enumerate(
@@ -797,7 +805,8 @@ class RiverInputs:
         ``"flow_without_mouth"``, ``"below_bound"``, ``"above_bound"``, ``"nan"``,
         ``"identical_tracers"``), ``variable``, ``message``, ``count`` (river-time
         values) and ``n_rivers``. A bound check also has ``bound`` and ``worst`` (the
-        most extreme value); ``flow_without_mouth`` has ``lost_m3s``, ``lost_pct`` and
+        most extreme value) and ``level``, the tracer's range level (see
+        :meth:`checks`); ``flow_without_mouth`` has ``lost_m3s``, ``lost_pct`` and
         the five ``largest`` rivers; ``identical_tracers`` names the other tracer in
         ``equals``. Concentrations are checked for active rivers at steps where they
         have flow only. An empty list is a clean file.
@@ -855,8 +864,9 @@ class RiverInputs:
             )
         scan = self._scan()
         for k, name in enumerate(self.tracers):
-            lower, upper = _bound(name)
+            lower, upper = self._bound(name)
             unit = self.units[k]
+            level = self._range(k)[0]
             if scan["n_nan"][k]:
                 out.append(
                     {
@@ -884,6 +894,7 @@ class RiverInputs:
                         "n_rivers": n_r,
                         "bound": float(lower),
                         "worst": worst,
+                        "level": level,
                     }
                 )
             if scan["n_above"][k]:
@@ -901,6 +912,7 @@ class RiverInputs:
                         "n_rivers": n_r,
                         "bound": float(upper),
                         "worst": worst,
+                        "level": level,
                     }
                 )
         for i, j in self.identical_tracers():
@@ -920,12 +932,16 @@ class RiverInputs:
     def checks(self) -> list[CheckRecord]:
         r"""Return what was judged, as :class:`~ocean_metrics.checks.CheckRecord`\ s.
 
-        One record per :meth:`problems` entry, at its check's level
-        (:data:`~ocean_metrics.checks.BUILTIN_LEVELS`), and a ``pass`` record for each
-        check that found nothing: ``rivers.discharge`` and ``rivers.nonfinite`` of
-        ``river_volume``, ``rivers.placement`` of ``river_index``, and
-        ``rivers.nonfinite``, ``rivers.range`` and ``rivers.identical`` of every
-        tracer. ``when`` is the file's whole time span: the scans read every step.
+        One record per :meth:`problems` entry, and a ``pass`` record for each check that
+        found nothing: ``rivers.discharge`` and ``rivers.nonfinite`` of ``river_volume``,
+        ``rivers.placement`` of ``river_index``, and ``rivers.nonfinite``,
+        ``rivers.range`` and ``rivers.identical`` of every tracer. A record's ``value``
+        is the count it found (0 for a pass) and its level is :attr:`limits`' ``checks:``
+        entry for its id judging that count, except ``rivers.range``: its level is the
+        tracer's, the most severe of its ``rivers:`` entry's levels for the lowest and
+        the highest value over the active rivers at the steps they flow (so a ``stop``
+        rule stops on the extreme), and its ``limit`` that entry. ``when`` is the file's
+        whole time span: the scans read every step.
         """
         when = None
         if self.times is not None and len(self.times):
@@ -934,53 +950,83 @@ class RiverInputs:
         found: dict[tuple[str, str], list[dict]] = {}
         for p in self.problems():
             found.setdefault((_CHECK_OF_KIND[p["kind"]], p["variable"]), []).append(p)
-        expected = [
-            ("rivers.discharge", "river_volume", "No negative discharge."),
-            ("rivers.nonfinite", "river_volume", "No missing (NaN) discharge."),
+        # (check, quantity, pass message, level and limit of a range record or None)
+        expected: list[tuple[str, str, str, dict | None]] = [
+            ("rivers.discharge", "river_volume", "No negative discharge.", None),
+            ("rivers.nonfinite", "river_volume", "No missing (NaN) discharge.", None),
             (
                 "rivers.placement",
                 "river_index",
                 "Every river with discharge has a grid cell of its own.",
+                None,
             ),
         ]
         for k, name in enumerate(self.tracers):
-            lower, upper = _bound(name)
+            lower, upper = self._bound(name)
+            limit = self.limits.river_for(name)[1]
+            level, lo, hi = self._range(k)
+            message = (
+                f"{name}: every active river within {lower:g} to {upper:g} "
+                f"{self.units[k]}."
+                if level == "pass"
+                else f"{name}: lowest {format_value(lo)}, highest {format_value(hi)} "
+                f"{self.units[k]}, outside its {level} limit ({limit.text()})."
+            )
             expected += [
-                ("rivers.nonfinite", name, f"{name}: no missing (NaN) values."),
+                ("rivers.nonfinite", name, f"{name}: no missing (NaN) values.", None),
+                ("rivers.range", name, message, {"level": level}),
                 (
-                    "rivers.range",
+                    "rivers.identical",
                     name,
-                    f"{name}: every active river within {lower:g} to {upper:g} "
-                    f"{self.units[k]}.",
+                    f"{name}: not equal to another tracer.",
+                    None,
                 ),
-                ("rivers.identical", name, f"{name}: not equal to another tracer."),
             ]
         out: list[CheckRecord] = []
 
-        def hit(check: str, quantity: str, p: dict) -> CheckRecord:
-            return builtin(
-                check,
-                found=True,
+        def record(check: str, quantity: str, message: str, value: float, **more):
+            return CheckRecord(
+                id=check,
                 source=self.source,
                 quantity=quantity,
-                value=float(p["count"]),
+                value=value,
                 when=when,
-                message=p["message"],
+                message=message,
+                **more,
             )
 
-        for check, quantity, message in expected:
+        def hit(check: str, quantity: str, p: dict) -> CheckRecord:
+            if check == "rivers.range":
+                entry = self.limits.river_for(quantity)[0]
+                return record(
+                    check,
+                    quantity,
+                    p["message"],
+                    float(p["count"]),
+                    level=p["level"],
+                    limit=self.limits.describe("rivers", entry),
+                )
+            return judge(
+                record(check, quantity, p["message"], float(p["count"])), self.limits
+            )
+
+        for check, quantity, message, range_ in expected:
             hits = found.pop((check, quantity), [])
             out.extend(hit(check, quantity, p) for p in hits)
-            if not hits:
+            if hits:
+                continue
+            if range_ is None:
+                out.append(judge(record(check, quantity, message, 0.0), self.limits))
+            else:
+                entry = self.limits.river_for(quantity)[0]
                 out.append(
-                    builtin(
+                    record(
                         check,
-                        found=False,
-                        source=self.source,
-                        quantity=quantity,
-                        value=0.0,
-                        when=when,
-                        message=message,
+                        quantity,
+                        message,
+                        0.0,
+                        level=range_["level"],
+                        limit=self.limits.describe("rivers", entry),
                     )
                 )
         # a tracer named twice in the file: its second set of problems
@@ -1292,7 +1338,7 @@ class RiverInputs:
                     name if v[0] == 0 else f"{name} = {format_value(v[0])}"
                 )
                 continue
-            panels.append((name, v, self._unit(k), _bound(name)))
+            panels.append((name, v, self._unit(k), self._bound(name)))
         notes = _wrap(
             "; ".join(
                 f"{label}: {', '.join(items)}"

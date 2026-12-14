@@ -1,0 +1,6 @@
+The ranges, thresholds and levels the checks judge by are now a limits file instead of constants in the code, and a suite's new `limits:` key names a site profile whose entries replace the shipped defaults.
+* A limits file has `ranges:` (the values an ocean cell of model output or an input file may hold), `rivers:` (river water) and `checks:` (the number a check's record carries, by check id). Each entry has `info`, `report` and `stop` rules and the `basis` for its numbers, and every record carries the limit that judged it.
+* A range rule can count only cells over deep or shallow water (`where: {bottom_deeper_than: 20}`) and can allow a share of cells outside it (`share_pct`), so a rule such as "temperature below -2 °C stops, except in cells shallower than 20 m" is one entry.
+* `om.health`, `om.input_health` and `om.rivers` take `limits=` (`ocean_metrics.limits.load(path)`). A run copies the limits in force into its report folder as `limits.yaml`, and `manifest.json` and `checks.json` record the site file and its sha256.
+* A project check (`check:` page) can leave its records' levels to a `checks:` entry for its id, which also overrides a level the function set.
+* The cached run-health and input-file scans are now keyed by the rules they counted against, so a changed range recounts the steps it covers; the first run after this release rescans once.
