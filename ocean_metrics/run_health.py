@@ -1927,7 +1927,8 @@ class RunHealth:
         for row in self.table().itertuples(index=False):
             v = row.variable
             ev = self._range(v)
-            bound = _bound_text(v, self.limits)
+            # one line in a message, however many the table cell takes
+            bound = _bound_text(v, self.limits).replace("\n", "; ")
             passes = {
                 "health.nonfinite": (0.0, f"{v} has no NaN or Inf ocean cells."),
                 "health.range": (

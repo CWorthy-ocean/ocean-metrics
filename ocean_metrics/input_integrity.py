@@ -1432,10 +1432,11 @@ class InputHealth:
             ]
         if not hits:
             worst = f"{format_value(r.worst_pct_bad)}%"
+            bound = r.bound.replace("\n", "; ")  # one line in a message
             message = (
-                f"{name} is within its bounds ({r.bound}) in every ocean cell."
+                f"{name} is within its bounds ({bound}) in every ocean cell."
                 if not r.worst_pct_bad
-                else f"{name} is outside its bounds ({r.bound}) in {worst} of ocean "
+                else f"{name} is outside its bounds ({bound}) in {worst} of ocean "
                 f"cells at worst, not enough to break a limit ({limit.text()})."
             )
             return [
