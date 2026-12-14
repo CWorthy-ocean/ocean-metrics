@@ -62,7 +62,8 @@ The built-in levels:
 ## In a suite
 
 Every `health:`, `rivers:` and `inputs:` page adds its scan's records once, however many
-of its figures the suite draws. A run writes them to `checks.json` in the report folder:
+of its figures the suite draws, and every `check:` page adds the records of a project's
+own check ([Adding a check](#adding-a-check)). A run writes them to `checks.json` in the report folder:
 
 ```json
 {
@@ -94,6 +95,69 @@ result.exit_code      # whether the pages drew: not the verdict
 ```
 
 A check page that fails, or whose source cannot be read, adds an `unevaluated` record
-(`id` `health.page`, `inputs.page` or `rivers.page`). The exit code keeps its meaning: it
+(`id` `health.page`, `inputs.page`, `rivers.page` or `check.page`). The exit code keeps its meaning: it
 says whether the pages drew (see [Running a report](suites.md#running-a-report)), and
 the verdict says what the checks found.
+
+## Adding a check
+
+A check of your own is a Python function that returns check records. A suite runs it
+from a `check:` page and judges its records with everything else.
+
+**1. Write the function** in a module of your project, for example
+`halifax_checks/cfl.py`:
+
+```python
+from ocean_metrics.checks import CheckRecord
+
+
+def hotspots(log: str, band: int = 10) -> list[CheckRecord]:
+    """Count cells near an open boundary with CFL > 1 in many logged steps."""
+    cells = count_boundary_hotspots(log, band)  # your own code
+    return [
+        CheckRecord(
+            id="halifax.cfl_hotspots",
+            source=log,
+            quantity="cfl_hotspot_cells",
+            value=len(cells),
+            level="report" if cells else "pass",
+            message=f"{len(cells)} cell(s) within {band} cells of an open boundary "
+            "with CFL > 1 in at least 5 steps",
+        )
+    ]
+```
+
+Give each record the `id` of your check, what it read as `source`, and the number it
+judged as `value`. Return one record per thing judged, including the ones that pass.
+A value that is NaN is never a pass: the record becomes `unevaluated`.
+
+**2. Make the module importable.** Install your project's checks into the environment,
+or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or C-Star's
+`check_paths`).
+
+**3. Add a page** to the suite:
+
+```yaml
+defaults:
+  logs: /runs/halifax/tasks/child-03/logs
+
+pages:
+  - title: "CFL hotspots near the open boundaries"
+    check:
+      call: "halifax_checks.cfl:hotspots"
+      args: {log: "{logs}/roms.out", band: 10}
+```
+
+`call` names the function as `"package.module:function"`; it is imported, never
+evaluated from text. `args` are its keyword arguments, and take `{placeholders}` from
+`defaults:` and `for_each` like any page: `"{logs}"` alone keeps the default's own value
+(a list stays a list), and inside a longer string it is filled in. Write a literal brace
+as `{{`.
+
+The page draws the records as a table in the report, and they go into `checks.json`
+and the verdict. A function that cannot be imported, raises, or returns something that
+is not check records fails the page, and the run records it as `unevaluated`
+(`check.page`); so does a function that returns no records.
+
+Before a check judges a run, give it a test with a known answer: a log or a field where
+you know what it must find.

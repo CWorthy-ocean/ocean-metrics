@@ -1,0 +1,335 @@
+"""``check:`` pages: a project's own check, imported by name and judged with the rest.
+
+Each test writes its own hook module into a temporary folder put on ``sys.path``, under a
+name no other test uses (pytest-xdist workers share nothing, but a module imported once
+stays in ``sys.modules``), and removes it again afterwards.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import sys
+import textwrap
+
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.pyplot as plt
+import pytest
+import yaml
+
+from ocean_metrics import checks
+from ocean_metrics.config import SuiteConfig
+from ocean_metrics.suites import pages as P
+from ocean_metrics.suites.run import run_suite
+
+_names = itertools.count()
+
+
+@pytest.fixture
+def hook(tmp_path, monkeypatch):
+    """Write a hook module from source; return its unique importable name."""
+    folder = tmp_path / "project_checks"
+    folder.mkdir()
+    monkeypatch.syspath_prepend(str(folder))
+    made = []
+
+    def write(source: str) -> str:
+        name = f"om_hook_{tmp_path.name}_{next(_names)}".replace("-", "_")
+        (folder / f"{name}.py").write_text(textwrap.dedent(source))
+        made.append(name)
+        return name
+
+    yield write
+    for name in made:
+        sys.modules.pop(name, None)
+    plt.close("all")
+
+
+#: A hook that counts the lines of a log holding a word, the way a project check of a
+#: model log would; it records every call so a test can see what it was given.
+LOG_HOOK = """
+    from ocean_metrics.checks import CheckRecord
+
+    CALLS = []
+
+    def count(log, word="BLOWUP", segments=()):
+        CALLS.append({"log": log, "word": word, "segments": segments})
+        with open(log) as f:
+            n = sum(word in line for line in f)
+        return [
+            CheckRecord(
+                id="project.blowup",
+                source=log,
+                quantity="blowup_lines",
+                value=n,
+                level="stop" if n else "pass",
+                message=f"{n} {word} line(s) in the log",
+            )
+        ]
+"""
+
+
+def _run(tmp_path, pages, **top):
+    suite = {
+        "name": "hooks",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "pages": pages,
+        **top,
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.dump(suite))
+    return run_suite(path)
+
+
+# -- the schema ------------------------------------------------------------------------
+
+
+def _suite(page, **top):
+    return SuiteConfig.model_validate(
+        {"name": "t", "pages": [{"title": "c", **page}], **top}
+    )
+
+
+@pytest.mark.parametrize(
+    ("check", "match"),
+    [
+        ({"args": {}}, "needs call"),
+        ({"call": "no_colon"}, "package.module:function"),
+        ({"call": "a.b:c:d"}, "package.module:function"),
+        ({"call": ":fn"}, "package.module:function"),
+        ({"call": "a:b", "kwargs": {}}, "no key"),
+        ({"call": "a:b", "args": [1, 2]}, "mapping"),
+    ],
+)
+def test_a_badly_written_check_page_is_a_schema_error(check, match):
+    with pytest.raises(ValueError, match=match):
+        _suite({"check": check})
+
+
+def test_a_check_page_takes_no_then_contours_or_draw():
+    for extra in ({"then": ["extremum"]}, {"contours": True}, {"draw": "plot"}):
+        with pytest.raises(ValueError):
+            _suite({"check": {"call": "a:b"}, **extra})
+
+
+def test_placeholders_in_call_and_args_are_filled_from_defaults():
+    suite = _suite(
+        {
+            "check": {
+                "call": "{project}.cfl:hotspots",
+                "args": {
+                    "logs": "{logs}",  # alone: the default's own value and type
+                    "log": "{logs}/roms.out",  # inside a string: formatted in
+                    "segments": "{segments}",
+                    "literal": "{{not a placeholder}}",
+                },
+            }
+        },
+        defaults={
+            "project": "halifax_checks",
+            "logs": "/runs/h1/tasks/child-03/logs",
+            "segments": [1, 2, 3],
+        },
+    )
+    (page,) = P.expand(suite)
+    assert page.kind == "check" and page.cache is False
+    assert page.kwargs == {
+        "call": "halifax_checks.cfl:hotspots",
+        "args": {
+            "logs": "/runs/h1/tasks/child-03/logs",
+            "log": "/runs/h1/tasks/child-03/logs/roms.out",
+            "segments": [1, 2, 3],
+            "literal": "{not a placeholder}",
+        },
+    }
+    assert page.as_dict()["kwargs"] == page.kwargs  # what the manifest records
+    # a filled-in call is checked too
+    bad = _suite({"check": {"call": "{fn}"}}, defaults={"fn": "nocolon"})
+    with pytest.raises(ValueError, match="package.module:function"):
+        P.expand(bad)
+
+
+def test_for_each_makes_one_check_page_per_item():
+    suite = _suite(
+        {
+            "title": "Log of {seg}",
+            "check": {"call": "p:f", "args": {"log": "/runs/{seg}/roms.out"}},
+            "for_each": {"seg": ["seg-01", "seg-02"]},
+        }
+    )
+    pages = P.expand(suite)
+    assert [p.kwargs["args"]["log"] for p in pages] == [
+        "/runs/seg-01/roms.out",
+        "/runs/seg-02/roms.out",
+    ]
+    assert len({P.check_key(p) for p in pages}) == 2
+
+
+def test_a_check_pages_args_pin_no_smoke_steps():
+    suite = _suite(
+        {"check": {"call": "p:f", "args": {"time": "2012-01-03", "times": ["2012"]}}}
+    )
+    pins = P.time_pins(P.expand(suite))
+    assert not pins.instants and not pins.windows
+
+
+# -- running ---------------------------------------------------------------------------
+
+
+def test_a_hook_reads_a_default_path_and_its_records_reach_the_verdict(tmp_path, hook):
+    module = hook(LOG_HOOK)
+    log = tmp_path / "roms.out"
+    log.write_text("step 1\nBLOWUP at step 2\nstep 3\n")
+    result = _run(
+        tmp_path,
+        [
+            {
+                "title": "Blow-ups in the log",
+                "check": {
+                    "call": f"{module}:count",
+                    "args": {"log": "{logs}/roms.out", "segments": "{segments}"},
+                },
+            }
+        ],
+        defaults={"logs": str(tmp_path), "segments": ["s1", "s2"]},
+    )
+    calls = sys.modules[module].CALLS
+    assert calls == [
+        {"log": str(log), "word": "BLOWUP", "segments": ["s1", "s2"]}
+    ]  # the list arrived as a list
+    assert result.exit_code == 0 and result.pages[0].status == "ok"
+    assert result.verdict == "stop"
+    (record,) = result.checks
+    assert record.id == "project.blowup" and record.value == 1
+    written = json.loads(result.checks_file.read_text())
+    assert written["checks"][0]["id"] == "project.blowup"
+    assert len(result.figures) == 1  # the records, drawn as a table
+    manifest = json.loads(result.manifest.read_text())
+    assert manifest["pages"][0]["results"][0]["quantity"] == "blowup_lines"
+
+
+def test_a_hook_may_return_plain_mappings(tmp_path, hook):
+    module = hook(
+        """
+        def f():
+            return [
+                {"id": "p.a", "source": "s", "quantity": "q", "value": 0.0,
+                 "level": "pass", "message": "fine"},
+                {"id": "p.b", "source": "s", "quantity": "q", "value": float("nan"),
+                 "level": "pass", "message": "north end"},
+            ]
+        """
+    )
+    result = _run(tmp_path, [{"title": "M", "check": {"call": f"{module}:f"}}])
+    by = {r.id: r for r in result.checks}
+    assert by["p.a"].level == "pass"
+    # a NaN is never a pass, whatever the hook said (Halifax's north-end check)
+    assert by["p.b"].level == checks.UNEVALUATED
+    assert result.verdict == checks.UNEVALUATED
+
+
+def test_a_record_without_a_level_or_a_limit_is_unevaluated(tmp_path, hook):
+    module = hook(
+        """
+        from ocean_metrics.checks import CheckRecord
+
+        def f():
+            return [CheckRecord(id="p.cfl", source="log", quantity="cfl", value=3.0,
+                                message="CFL max")]
+        """
+    )
+    result = _run(tmp_path, [{"title": "CFL", "check": {"call": f"{module}:f"}}])
+    (record,) = result.checks
+    assert record.level == checks.UNEVALUATED
+    assert "'p.cfl'" in record.message
+
+
+@pytest.mark.parametrize(
+    ("source", "call", "reason"),
+    [
+        ("def f():\n    raise RuntimeError('no log yet')\n", "f", "no log yet"),
+        ("def f():\n    return {'id': 'x'}\n", "f", "not a list of check records"),
+        ("def f():\n    return [{'id': 'x'}]\n", "f", "not one"),
+        ("def f():\n    return [3]\n", "f", "int among its records"),
+        ("def f():\n    return []\n", "f", "returned no check records"),
+        ("X = 3\n", "X", "is not a function"),
+        ("def f():\n    return []\n", "g", "has no 'g'"),
+    ],
+)
+def test_a_hook_that_judges_nothing_is_unevaluated(
+    tmp_path, hook, source, call, reason
+):
+    module = hook(source)
+    result = _run(tmp_path, [{"title": "H", "check": {"call": f"{module}:{call}"}}])
+    assert result.verdict == checks.UNEVALUATED
+    (record,) = result.checks
+    assert record.level == checks.UNEVALUATED
+    assert record.id == "check.page" and record.source == f"{module}:{call}"
+    assert reason in record.message
+
+
+def test_a_module_that_cannot_be_imported_says_where_to_put_it(tmp_path):
+    result = _run(
+        tmp_path, [{"title": "H", "check": {"call": "no_such_project.checks:f"}}]
+    )
+    assert result.exit_code == 1  # nothing drew
+    assert result.problems[0].kind == "failed"
+    (record,) = result.checks
+    assert record.level == checks.UNEVALUATED
+    assert "sys.path" in record.message
+
+
+def test_a_check_page_is_never_drawn_as_a_summary(tmp_path, hook):
+    # with no compare page, a page taken for a summary would fail "no compare page"
+    module = hook(LOG_HOOK)
+    log = tmp_path / "roms.out"
+    log.write_text("clean\n")
+    page = P.expand(
+        _suite({"check": {"call": f"{module}:count", "args": {"log": str(log)}}})
+    )[0]
+    ctx: dict = {}
+    figures = P.build(page, run_context=ctx)
+    assert len(figures) == 1
+    (records,) = ctx["checks"].values()
+    assert records[0].level == "pass"
+
+
+def test_list_only_names_the_function_a_check_page_calls(tmp_path, capsys):
+    path = tmp_path / "suite.yaml"
+    path.write_text(
+        yaml.dump(
+            {
+                "name": "hooks",
+                "output_dir": str(tmp_path / "out"),
+                "pages": [{"title": "CFL", "check": {"call": "p.cfl:hotspots"}}],
+            }
+        )
+    )
+    result = run_suite(path, list_only=True)
+    assert result.verdict is None
+    assert "[check  ] CFL  (calls p.cfl:hotspots)" in capsys.readouterr().out
+
+
+def test_a_long_list_of_records_continues_on_more_pages():
+    records = [
+        checks.CheckRecord(
+            id="p.many",
+            source="s",
+            quantity=f"q{i}",
+            value=float(i),
+            level="report" if i % 7 == 0 else "pass",
+            message="a finding with a fairly long description " * 3,
+        )
+        for i in range(120)
+    ]
+    figs = checks.figures(records, title="Many")
+    assert len(figs) > 1
+    assert [s for s, _ in figs][:2] == ["", "-2"]
+    for _, fig in figs:
+        assert fig.get_size_inches()[1] <= 11.0
+    plt.close("all")

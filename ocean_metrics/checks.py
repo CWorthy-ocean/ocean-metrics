@@ -38,6 +38,7 @@ __all__ = [
     "CheckRecord",
     "builtin",
     "describe",
+    "figures",
     "judge",
     "verdict",
     "write",
@@ -317,6 +318,69 @@ def _writable(record: CheckRecord) -> CheckRecord:
             message=f"this record could not be written: {exc}",
         )
     return record
+
+
+def figures(records: Iterable[CheckRecord], *, title: str) -> list[tuple[str, Any]]:
+    """Draw ``records`` as a table, worst first: ``(suffix, Figure)`` pairs.
+
+    One row per record (level, check, quantity, value, message), continued on further
+    Letter pages as needed: ``""`` then ``"-2"``, ... A report page, like the run-health
+    summary; matplotlib only.
+    """
+    from matplotlib.figure import Figure
+
+    from ocean_metrics.plot._numbers import format_value
+    from ocean_metrics.plot.typography import PAGE_W
+    from ocean_metrics.run_health import (
+        _LETTER,
+        _SUMMARY_PT,
+        _TITLE_IN,
+        _draw_grid,
+        _draw_title,
+        _lay_out,
+    )
+
+    records = sorted(
+        records, key=lambda r: -VERDICT_ORDER.index(r.level or UNEVALUATED)
+    )
+    header = ("Level", "Check", "Quantity", "Value", "What was found")
+    rows = [
+        (
+            r.level or UNEVALUATED,
+            r.id,
+            r.quantity,
+            "" if r.value is None else format_value(r.value),
+            r.message,
+        )
+        for r in records
+    ]
+
+    def lay_out(chunk):
+        return _lay_out(
+            [header, *chunk], PAGE_W - 0.6, _SUMMARY_PT, fixed={1: 1.6}, flexible=4
+        )
+
+    # as many rows to a page as fit a Letter page under the title
+    room = _LETTER[1] - _TITLE_IN - 0.25
+    heights = lay_out(rows)[2]
+    pages, start, used = [], 0, heights[0]
+    for i, h in enumerate(heights[1:]):
+        if used + h > room and i > start:
+            pages.append(rows[start:i])
+            start, used = i, heights[0]
+        used += h
+    pages.append(rows[start:])
+    out = []
+    for k, chunk in enumerate(pages):
+        cells, widths, row_heights = lay_out(chunk)
+        height = _TITLE_IN + sum(row_heights) + 0.25
+        fig = Figure(figsize=(PAGE_W, height))
+        _draw_title(fig, title if k == 0 else f"{title} (continued)", False)
+        _draw_grid(
+            fig, 0.3, height - _TITLE_IN, widths, row_heights, cells, _SUMMARY_PT
+        )
+        out.append(("" if k == 0 else f"-{k + 1}", fig))
+    return out
 
 
 def write(

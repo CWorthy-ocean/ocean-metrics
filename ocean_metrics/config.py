@@ -43,7 +43,12 @@ _PAGE_KINDS = (
     "health",
     "rivers",
     "inputs",
+    "check",
 )
+
+#: The keys of a ``check:`` page: the function to call, as ``"module:function"``, and
+#: the keyword arguments it is called with.
+CHECK_KEYS = ("call", "args")
 
 #: The ``draw:`` values a ``compare:`` page accepts: which
 #: :class:`~ocean_metrics.comparison.ComparisonSet` method draws it, with the page's
@@ -139,6 +144,24 @@ def check_draw(title: str, draw: str, contours: Any) -> None:
         raise ValueError(
             f"page {title!r}: contours: only applies to draw: plot (this "
             f"page draws with {draw})"
+        )
+
+
+def check_call(title: str, call: Any) -> None:
+    """Raise unless ``call`` names a function as ``"package.module:function"``.
+
+    The one check of a ``check:`` page's ``call:``, called at load time (a value still
+    holding a ``{placeholder}`` is left for later) and again once placeholders are
+    filled, by :func:`ocean_metrics.suites.pages.expand`. Whether the module imports
+    is only known when the page runs.
+    """
+    if isinstance(call, str) and "{" in call:
+        return
+    module, _, name = call.partition(":") if isinstance(call, str) else ("", "", "")
+    if not module or not name or ":" in name or " " in call:
+        raise ValueError(
+            f"page {title!r}: check: call: {call!r} must name a function as "
+            '"package.module:function" (for example "halifax_checks.cfl:hotspots")'
         )
 
 
@@ -359,6 +382,14 @@ class PageConfig(BaseModel):
     :data:`HEALTH_DRAWS`/:data:`RIVER_DRAWS`). They take ``for_each:``, ``plot:`` and
     ``caption:`` but not ``then:`` or ``contours:``.
 
+    ``check`` runs a project's own check: ``{call: "package.module:function", args:
+    {...}}``. The function is imported (never evaluated from text) and called with
+    ``args`` as keyword arguments; it returns check records
+    (:class:`ocean_metrics.checks.CheckRecord`), which the page draws as a table. Its
+    module must be importable: installed, or its folder on ``sys.path``. ``args`` takes
+    ``{placeholders}`` from ``defaults:`` and ``for_each``. It takes ``for_each:`` and
+    ``caption:``, but not ``then:``, ``contours:`` or ``draw:``.
+
     ``inputs`` draws the per-variable integrity table of
     :func:`ocean_metrics.input_integrity.input_health` over input files: a mapping with
     ``sources`` (catalog names, or ``{name, label, vars}`` mappings; nested lists are
@@ -401,6 +432,7 @@ class PageConfig(BaseModel):
     health: dict[str, Any] | None = None
     rivers: dict[str, Any] | None = None
     inputs: dict[str, Any] | None = None
+    check: dict[str, Any] | None = None
     for_each: dict[str, Any] | None = None
     plot: dict[str, Any] = Field(default_factory=dict)
     then: list[str | dict[str, Any]] | None = None
@@ -421,8 +453,8 @@ class PageConfig(BaseModel):
                     "section: (YAML reads that as null)"
                 )
             raise ValueError(
-                f"page {self.title!r} must have exactly one of field:/compare:/"
-                f"summary:/section:/XY:/TS:/health:/rivers:/inputs: -- found "
+                f"page {self.title!r} must have exactly one of "
+                f"{'/'.join(f'{k}:' for k in _PAGE_KINDS)} -- found "
                 f"{kinds or 'none'}{hint}"
             )
         return self
@@ -440,8 +472,9 @@ class PageConfig(BaseModel):
         "health",
         "rivers",
         "inputs",
+        "check",
     ]:
-        """Which page kind this is (``field``, ``compare``, ... ``inputs``)."""
+        """Which page kind this is (``field``, ``compare``, ... ``check``)."""
         for k in _PAGE_KINDS:
             if getattr(self, k) is not None:
                 return k  # type: ignore[return-value]
@@ -524,6 +557,29 @@ class PageConfig(BaseModel):
         spec = getattr(self, self.kind) if self.kind in _DIAGNOSTIC_DRAWS else None
         if spec is not None and "draw" in spec:
             check_diagnostic_draw(self.title, self.kind, spec["draw"])
+        return self
+
+    @model_validator(mode="after")
+    def _check_is_well_shaped(self) -> PageConfig:
+        if self.check is None:
+            return self
+        unknown = sorted(set(self.check) - set(CHECK_KEYS))
+        if unknown:
+            raise ValueError(
+                f"page {self.title!r}: check: has no key(s) {unknown} -- it takes "
+                f"{list(CHECK_KEYS)}"
+            )
+        if "call" not in self.check:
+            raise ValueError(
+                f'page {self.title!r}: check: needs call: "package.module:function"'
+            )
+        check_call(self.title, self.check["call"])
+        args = self.check.get("args", {})
+        if not isinstance(args, dict) and not (isinstance(args, str) and "{" in args):
+            raise ValueError(
+                f"page {self.title!r}: check: args: must be a mapping of keyword "
+                f"arguments, got {args!r}"
+            )
         return self
 
     @model_validator(mode="after")
