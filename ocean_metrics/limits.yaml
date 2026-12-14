@@ -13,12 +13,15 @@ ranges:
   "*":
     report: {below: 0.0, share_pct: 0.1}
     basis: >-
-      Any variable with no entry of its own is a concentration or a flux, which cannot
-      be negative.
-  temp:
+      A variable with no entry of its own is taken for a concentration, which cannot
+      be negative. A signed quantity (a velocity, a flux, a difference, an anomaly)
+      needs an entry of its own; those ucla-roms and MARBL write are below.
+  temp: &temp
     report: {below: -2.5, above: 36.0, share_pct: 0.1}
     basis: >-
       Seawater freezes near -1.9 degC; no open ocean is warmer than about 35 degC.
+  insitu_temp: *temp
+  sst: *temp
   salt:
     report: {below: 0.0, above: 42.0, share_pct: 0.1}
     basis: Open-ocean salinity is 30-40 PSU; only enclosed seas pass 40.
@@ -36,9 +39,101 @@ ranges:
     report: {below: -10.0, above: 10.0, share_pct: 0.1}
     basis: >-
       Tides and surges move the free surface a few meters; 10 m is a numerical problem.
+  w: &vertical
+    report: {below: -1.0, above: 1.0, share_pct: 0.1}
+    basis: >-
+      Vertical velocity (m/s) is signed. It stays under about 0.05 m/s even at fronts
+      and over steep topography; faster than 1 m/s is a numerical problem.
+  omega: *vertical
+  rho:
+    report: {below: -50.0, above: 50.0, share_pct: 0.1}
+    basis: >-
+      ROMS' density anomaly, density minus the reference rho0 of about 1027 kg/m3, is
+      signed: fresh water is about -30 and the densest seawater a few above 0.
   pH:
     report: {below: 6.5, above: 9.0, share_pct: 0.1}
     basis: Seawater pH stays within about 7.3-8.5, even in a CDR plume.
+  # MARBL's diagnostics that are differences, fluxes or tendencies: signed.
+  FG_CO2: &air_sea
+    report: {below: -0.1, above: 0.1, share_pct: 0.1}
+    basis: >-
+      The air-sea CO2 flux (mmol/m2/s) is signed by its direction. It stays within
+      about 0.002 even over a CDR release; past 0.1 is a unit slip (in MARBL's own
+      nmol/cm2/s the number is 100 times larger).
+  FG_ALT_CO2: *air_sea
+  DpCO2: &dpco2
+    report: {below: -1000.0, above: 10000.0, share_pct: 0.1}
+    basis: >-
+      Ocean minus atmospheric pCO2 (ppm) is signed. It is never below minus the
+      atmosphere's (about -420), and a DIC release can raise it to a few thousand.
+  DpCO2_ALT_CO2: *dpco2
+  DCO2STAR: &dco2star
+    report: {below: -1000.0, above: 1000.0, share_pct: 0.1}
+    basis: >-
+      Dissolved CO2 minus its saturation value (mmol/m3) is signed. CO2* itself is
+      about 10-30 at the surface, so a difference past 1000 is a unit slip.
+  DCO2STAR_ALT_CO2: *dco2star
+  AOU:
+    report: {below: -500.0, above: 500.0, share_pct: 0.1}
+    basis: >-
+      Oxygen saturation minus oxygen (mmol/m3) is signed: negative where
+      photosynthesis supersaturates the water. Saturation stays under about 470.
+  Jint_Ctot: &jint
+    report: {below: -0.001, above: 0.001, share_pct: 0.1}
+    basis: >-
+      A column integral of MARBL's conservative sources and sinks (mmol/m2/s), of
+      either sign and rounding-sized (about 1e-18). One as large as an air-sea flux
+      means the element is not conserved.
+  Jint_Ntot: *jint
+  Jint_Ptot: *jint
+  Jint_Sitot: *jint
+  Jint_Fetot: *jint
+  # MARBL's restoring tendencies (per second, in the tracer's units).
+  PO4_RESTORE_TEND: &restore
+    report: {below: -1.0, above: 1.0, share_pct: 0.1}
+    basis: >-
+      Restoring moves a tracer toward a climatology by its difference from the target
+      over days, in either direction: far under 1 per second in the tracer's units.
+  NO3_RESTORE_TEND: *restore
+  SiO3_RESTORE_TEND: *restore
+  NH4_RESTORE_TEND: *restore
+  Fe_RESTORE_TEND: *restore
+  Lig_RESTORE_TEND: *restore
+  O2_RESTORE_TEND: *restore
+  DIC_RESTORE_TEND: *restore
+  DIC_ALT_CO2_RESTORE_TEND: *restore
+  ALK_RESTORE_TEND: *restore
+  ALK_ALT_CO2_RESTORE_TEND: *restore
+  DOC_RESTORE_TEND: *restore
+  DON_RESTORE_TEND: *restore
+  DOP_RESTORE_TEND: *restore
+  DOPr_RESTORE_TEND: *restore
+  DONr_RESTORE_TEND: *restore
+  DOCr_RESTORE_TEND: *restore
+  zooC_RESTORE_TEND: *restore
+  spChl_RESTORE_TEND: *restore
+  spC_RESTORE_TEND: *restore
+  spP_RESTORE_TEND: *restore
+  spFe_RESTORE_TEND: *restore
+  spCaCO3_RESTORE_TEND: *restore
+  diatChl_RESTORE_TEND: *restore
+  diatC_RESTORE_TEND: *restore
+  diatP_RESTORE_TEND: *restore
+  diatFe_RESTORE_TEND: *restore
+  diatSi_RESTORE_TEND: *restore
+  diazChl_RESTORE_TEND: *restore
+  diazC_RESTORE_TEND: *restore
+  diazP_RESTORE_TEND: *restore
+  diazFe_RESTORE_TEND: *restore
+  # The CDR module's sources, per cell (meq/s for alkalinity, mmol/s for DIC).
+  ALK_source: &cdr_source
+    report: {below: -1.0e9, above: 1.0e9, share_pct: 0.1}
+    basis: >-
+      A CDR release or removal rate is signed. A project of 1 Mt CO2 a year moves
+      about 7e5 mmol/s in all, so past 1e9 in one cell is a unit slip.
+  ALK_ALT_source: *cdr_source
+  DIC_source: *cdr_source
+  DIC_ALT_source: *cdr_source
   Tair:
     report: {below: -60.0, above: 60.0, share_pct: 0.1}
     basis: Beyond the coldest and hottest air temperatures recorded (degC).
@@ -62,6 +157,25 @@ ranges:
       slips stand out.
   pco2_air: *co2
   pco2_air_alt: *co2
+  # A tidal file's harmonics: real and imaginary parts, signed.
+  ssh_Re: &tide_ssh
+    report: {below: -20.0, above: 20.0, share_pct: 0.1}
+    basis: >-
+      A tidal elevation harmonic (m) is signed. The largest tides, in the Bay of
+      Fundy, have an amplitude under 9 m; past 20 m is a unit slip.
+  ssh_Im: *tide_ssh
+  pot_Re: &tide_pot
+    report: {below: -2.0, above: 2.0, share_pct: 0.1}
+    basis: The equilibrium tidal potential (m) is signed and under about 0.5 m.
+  pot_Im: *tide_pot
+  u_Re: &tide_speed
+    report: {below: -15.0, above: 15.0, share_pct: 0.1}
+    basis: >-
+      A tidal current harmonic (m/s) is signed. The fastest tidal currents, in narrow
+      straits, run about 10 m/s; past 15 m/s is a unit slip.
+  u_Im: *tide_speed
+  v_Re: *tide_speed
+  v_Im: *tide_speed
 
 # -- rivers: the values river water may carry (per tracer, in the file's units) --------
 #

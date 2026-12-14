@@ -217,6 +217,11 @@ In `ranges`, a rule is applied to every ocean cell. Two more keys say how:
 - `share_pct`: how much of the cells (percent) may be outside at a step before the rule applies. The defaults report a range broken in more than 0.1% of the cells, so a tracer that dips just below zero in a few cells is not reported. Without it, one cell is enough.
 - `where`: which cells the rule counts, by the depth of the bottom: `bottom_deeper_than` or `bottom_shallower_than`, in meters.
 
+The shipped `*` entry treats a variable as a concentration: it reports one below zero.
+A signed variable (a velocity, a flux, a difference) needs an entry of its own, or it
+is reported as negative; the shipped file has them for the signed variables ucla-roms
+and MARBL write.
+
 Halifax's rule (D41), "temperature below -2 °C stops the run, except in cells shallower
 than 20 m, where it is reported unless below -3 °C":
 

@@ -130,11 +130,6 @@ _SKIP = frozenset(
     }
 )
 
-#: Variables for which a negative value is ordinary; every other one is a concentration.
-_NOT_CONCENTRATION = frozenset(
-    {"temp", "salt", "u", "v", "zeta", "ubar", "vbar", "hbls", "hbbl"}
-)
-
 #: The boundary-layer depths (m), bounded below by 0 and above by the local depth ``h``:
 #: a bound no ``ranges:`` rule can state, so they are counted against it and their share
 #: outside is judged by the ``checks:`` entry :data:`_LAYER_CHECK`.
@@ -2164,12 +2159,12 @@ class RunHealth:
         neg = sorted(of("negative"), key=lambda p: -p["worst_pct"])
         if neg:
             table = self.table()
-            n_tracers = int(
-                sum(
-                    1
-                    for v in table["variable"]
-                    if v not in _NOT_CONCENTRATION and not is_ph(v)
-                )
+            # a tracer is what its limits judge as a concentration: never below zero
+            n_tracers = sum(
+                1
+                for v in table["variable"]
+                if v not in _LAYER_DEPTHS
+                and any(r.is_sign() for _, r in self.limits.range_for(v)[1].rules())
             )
             items = [sticky(f"{p['variable']} {_pct(p['worst_pct'])}%") for p in neg]
             still = sum(1 for p in neg if p["latest_pct"] > 0)

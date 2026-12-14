@@ -380,3 +380,49 @@ def test_the_shared_evaluator_picks_the_most_severe_applying_rule():
     counts, _ = count_cells(limit.rules(), x, np.isfinite(x), None)
     assert counts.tolist() == [[2, 4], [0, 0], [0, 4]]
     assert limit.evaluate([counts]).level == "report"
+
+
+# -- signed quantities: an entry of their own, not the concentration rule --------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    # what C-Star's smoke test on ucla-roms 0.17.1 output found judged as concentrations
+    ["w", "FG_CO2", "FG_ALT_CO2"],
+)
+def test_a_signed_quantity_the_smoke_test_found_has_its_own_entry(name):
+    entry, limit = load().range_for(name)
+    assert entry == name
+    below, above = limit.report_bounds()
+    assert below < 0 < above and limit.basis
+
+
+def test_signed_quantities_pass_and_a_concentration_still_reports(
+    tmp_path, isolated_catalogs, monkeypatch
+):
+    real = trh._fields
+
+    def fields(i, shift):
+        f = real(i, shift)
+        half = np.where(np.arange(trh.NX) % 2, -1.0, 1.0) * np.ones_like(f["temp"])
+        f["w"] = 1e-3 * half  # down in half the columns, up in the rest
+        f["AOU"] = 20.0 * half  # supersaturated in half
+        f["DOC"] = 10.0 * half  # a concentration: negative is a problem
+        return f
+
+    monkeypatch.setattr(trh, "_fields", fields)
+    result = health(trh.write_run(tmp_path / "run", isolated_catalogs, steps=2))
+
+    ranges = {r.quantity: r for r in result.checks() if r.id == "health.range"}
+    for name in ("w", "AOU"):
+        assert (ranges[name].level, ranges[name].limit["name"]) == ("pass", name)
+    assert (ranges["DOC"].level, ranges["DOC"].limit["name"]) == ("report", "*")
+    assert [p["variable"] for p in result.problems() if p["kind"] == "negative"] == [
+        "DOC"
+    ]
+    # the summary counts as tracers what its limits judge as concentrations: the
+    # fixture's 11 and DOC, not temp, salt, the velocities, zeta, w or AOU
+    (row,) = [
+        r for r in result._summary_rows(5, 3) if r[0] == "Negative concentrations"
+    ]
+    assert row[1].startswith("1 of 12 tracers")

@@ -1,0 +1,1 @@
+Run health and the input-file checks no longer report signed quantities as negative concentrations: the shipped limits give ranges of their own to vertical velocity, ROMS' density anomaly, MARBL's air-sea CO2 fluxes, pCO2 and CO2* differences, AOU, conservation integrals and restoring tendencies, the CDR sources, and tidal harmonics.
