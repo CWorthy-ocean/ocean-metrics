@@ -81,6 +81,7 @@ _REPORT_ARTIFACTS = (
     "refs",
     "run_info",
     "manifest.json",
+    "checks.json",
     "run.log",
     "suite.yaml",
 )
@@ -530,6 +531,16 @@ class SuiteResult:
     refs: list[Path] = _dc_field(default_factory=list)
     #: Everything wrong with the pages that were attempted (see :class:`PageProblem`).
     problems: list[PageProblem] = _dc_field(default_factory=list)
+    #: Every check record of the run (:class:`ocean_metrics.checks.CheckRecord`), in
+    #: the order the check pages made them; also in :attr:`checks_file`.
+    checks: list[Any] = _dc_field(default_factory=list)
+    #: The worst level of :attr:`checks` (:func:`ocean_metrics.checks.verdict`):
+    #: ``pass``, ``info``, ``report``, ``unevaluated`` or ``stop``. ``None`` when the
+    #: suite has no check page (``health:``, ``rivers:``, ``inputs:``), or nothing ran
+    #: (``list_only``). Separate from :attr:`exit_code`, which says whether pages drew.
+    verdict: str | None = None
+    #: ``checks.json`` in the report directory: the verdict and every record.
+    checks_file: Path | None = None
 
     @property
     def exit_code(self) -> int:
@@ -804,6 +815,8 @@ def _write_manifest(
         # ordinary full run
         "modes": modes,
         "problems": [asdict(p) for p in problems or []],
+        # what judged the check records in checks.json
+        "limits": _LIMITS_INFO,
         # The cover page's content (see ocean_metrics.suites.cover.RunInfo.as_dict).
         "run_info": run_info,
         # What the suite asked of report.pdf's rasters, and whether the Ghostscript
@@ -825,6 +838,71 @@ def _write_manifest(
         ],
     }
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+
+
+#: What judged a run's check records, as recorded in ``manifest.json`` and
+#: ``checks.json``: the levels built into each check (``file`` and ``sha256`` are for a
+#: limits file).
+_LIMITS_INFO: dict[str, Any] = {"profile": "built-in", "file": None, "sha256": None}
+
+
+def _check_lines(verdict: str | None, records: list[Any]) -> list[str]:
+    """Return the end-of-run lines for the checks: the verdict, then each finding.
+
+    Every record that is not ``pass`` or ``info`` gets a line, worst first.
+    """
+    from ocean_metrics import checks as _checks
+
+    if verdict is None:
+        return []
+    shown = [r for r in records if r.level not in ("pass", "info")]
+    shown.sort(key=lambda r: -_checks.VERDICT_ORDER.index(r.level))
+    lines = [
+        f"verdict: {verdict} ({len(records)} check record(s), {len(shown)} to read)"
+    ]
+    lines += [f"  {_checks.describe(r)}" for r in shown]
+    return lines
+
+
+def _mode_tag(smoke: int | None, self_check: bool, only_globs: list[str]) -> str:
+    """Return what a test run adds to its report folder's name (``-smoke``, ...)."""
+    return "".join(
+        tag
+        for on, tag in (
+            (smoke is not None, "-smoke"),
+            (self_check, "-selfcheck"),
+            (bool(only_globs), _only_tag(only_globs) if only_globs else ""),
+        )
+        if on
+    )
+
+
+def _drop_stale_verdict(raw: Any, mode_tag: str) -> None:
+    """Delete the ``checks.json`` an earlier run left in this suite's report folder.
+
+    Called before anything that can fail, from the suite as parsed (``raw``, a mapping;
+    even one that did not validate, as far as its ``name`` and ``output_dir`` can be
+    read), so a run that fails never leaves the previous run's verdict behind. A
+    timestamped report folder is new each run and has none.
+    """
+    from ocean_metrics import outputs
+
+    if not isinstance(raw, dict) or raw.get("timestamped_dir"):
+        return
+    name, out = raw.get("name"), raw.get("output_dir")
+    if not isinstance(name, str) or (out is not None and not isinstance(out, str)):
+        return
+    folder = Path(out).expanduser() if out else outputs.base_dir()
+    (folder / outputs.slug(name + mode_tag) / "checks.json").unlink(missing_ok=True)
+
+
+def _output_dir(suite: Any) -> Path:
+    """Return the folder a suite's report folders go in (``output_dir:``, or the default)."""
+    from ocean_metrics import outputs
+
+    return (
+        Path(suite.output_dir).expanduser() if suite.output_dir else outputs.base_dir()
+    )
 
 
 def _resolve_catalog_dirs(entries: list[str], suite_path: Path) -> list[Path]:
@@ -1249,7 +1327,13 @@ def run_suite(
 
     path = Path(path).expanduser()
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    suite = SuiteConfig.model_validate(raw)
+    mode_tag = _mode_tag(smoke, self_check, _only_globs(only))
+    try:
+        suite = SuiteConfig.model_validate(raw)
+    except ValueError:
+        if not list_only:
+            _drop_stale_verdict(raw, mode_tag)
+        raise
 
     if smoke is not None and smoke < 1:
         raise ValueError(f"smoke: need at least 1 time step, got {smoke}")
@@ -1269,17 +1353,12 @@ def run_suite(
         )
         if v is not None
     }
-    mode_tag = "".join(
-        tag
-        for key, tag in (
-            ("smoke", "-smoke"),
-            ("self_check", "-selfcheck"),
-            ("only", _only_tag(only_globs)),
-        )
-        if key in modes
-    )
     smoke_sources: list[str] | None = None
     smoke_dir: Path | None = None
+    if not list_only:
+        # The verdict of the run before must not outlive it: a run that fails before
+        # it writes its own checks.json (a refresh, an expand error) leaves none.
+        _drop_stale_verdict(suite.model_dump(), mode_tag)
 
     with _capture_terminal() as cap, contextlib.ExitStack() as stack:
         catalog_dirs = _resolve_catalog_dirs(suite.catalog_search_paths, path)
@@ -1464,11 +1543,7 @@ def run_suite(
                     print(f"      will be skipped: {p.problem}")
             return SuiteResult(pages=expanded)
 
-        output_dir = (
-            Path(suite.output_dir).expanduser()
-            if suite.output_dir
-            else outputs.base_dir()
-        )
+        output_dir = _output_dir(suite)
         output_dir.mkdir(parents=True, exist_ok=True)
         if suite.timestamped_dir:
             report_dir = output_dir / _report_dir_name(
@@ -1521,19 +1596,49 @@ def run_suite(
             run_info=info.as_dict() if info else None,
             modes=modes or None,
         )
+        from ocean_metrics import checks as _checks
+
+        # what a run that dies leaves: no verdict, never the last run's
+        checks_path = report_dir / "checks.json"
+        _checks.write(
+            checks_path,
+            [],
+            verdict=None,
+            limits=_LIMITS_INFO,
+            modes=modes or None,
+            complete=False,
+        )
+        finished = {"done": False}
 
         pdf_path = (report_dir / "report.pdf") if suite.pdf else None
         pooled_records: list[dict[str, Any]] = []
         # where the records since the last ``section:`` divider begin
         section_start = 0
         # what ``health:``/``rivers:``/``inputs:`` pages share: the diagnostic objects,
-        # computed by the first page that needs each, and the job-segment start dates,
-        # read from the workplan only when a health page builds (a failure there is that
-        # page's, not the report's)
+        # computed by the first page that needs each, their check records, and the
+        # job-segment start dates, read from the workplan only when a health page
+        # builds (a failure there is that page's, not the report's)
         run_context: dict[str, Any] = {
             "joins": lambda: cover.segment_starts(suite, path),
             "objects": {},
+            "checks": {},
         }
+
+        def keep_what_was_found() -> None:
+            # A run that raises partway still leaves the records it made (a stop found
+            # before the failure among them), marked incomplete and with no verdict.
+            if not finished["done"]:
+                found = [r for f in run_context["checks"].values() for r in f]
+                _checks.write(
+                    checks_path,
+                    [_checks.judge(r) for r in found],
+                    verdict=None,
+                    limits=_LIMITS_INFO,
+                    modes=modes or None,
+                    complete=False,
+                )
+
+        stack.callback(keep_what_was_found)
 
         from ocean_metrics.suites.report import PDF_DPI, PNG_DPI, SMOKE_DPI, PdfReport
 
@@ -1572,6 +1677,11 @@ def run_suite(
                     problems.append(
                         PageProblem(page.title, "skipped", page.problem, 0.0)
                     )
+                    if page.kind in _pages.CHECK_KINDS:
+                        run_context["checks"].setdefault(
+                            _pages.check_key(page),
+                            [_pages.page_unevaluated(page, page.problem)],
+                        )
                     continue
                 t0 = time.perf_counter()
                 watch = (
@@ -1591,7 +1701,7 @@ def run_suite(
                             ),
                             **(
                                 {"run_context": run_context}
-                                if page.kind in ("health", "rivers", "inputs")
+                                if page.kind in _pages.CHECK_KINDS
                                 else {}
                             ),
                         )
@@ -1626,6 +1736,12 @@ def run_suite(
                             page.title, kind, page.reason, page.elapsed, page.peak_mb
                         )
                     )
+                    if page.kind in _pages.CHECK_KINDS:
+                        # a failure before its records were made: it judged nothing
+                        run_context["checks"].setdefault(
+                            _pages.check_key(page),
+                            [_pages.page_unevaluated(page, page.reason)],
+                        )
                     continue
                 page.status = "ok"
                 print(f"   done in {page.elapsed:.1f}s")
@@ -1692,6 +1808,20 @@ def run_suite(
             modes=modes or None,
             problems=problems,
         )
+        records = [r for found in run_context["checks"].values() for r in found]
+        records = [_checks.judge(r) for r in records]
+        has_checks = any(p.kind in _pages.CHECK_KINDS for p in expanded)
+        verdict = _checks.verdict(records) if has_checks else None
+        _checks.write(
+            checks_path,
+            records,
+            verdict=verdict,
+            limits=_LIMITS_INFO,
+            modes=modes or None,
+        )
+        finished["done"] = True
+        for line in _check_lines(verdict, records):
+            print(line)
 
         if not mode_tag:  # a smoke/self-check/partial report is not "the latest report"
             latest_path = output_dir / "latest.txt"
@@ -1718,6 +1848,9 @@ def run_suite(
                 if r["snapshot"]
             ],
             problems=problems,
+            checks=records,
+            verdict=verdict,
+            checks_file=checks_path,
         )
     return result
 
@@ -1828,6 +1961,10 @@ def main(argv: list[str] | None = None) -> int:
         summary_lines.append(
             f"  refs: {len(result.refs)} reference snapshot(s) -> "
             f"{result.report_dir / 'refs'}"
+        )
+    if result.verdict is not None:
+        summary_lines.append(
+            f"  checks: {result.checks_file} (verdict {result.verdict})"
         )
     summary_lines.extend(_problem_lines(result.problems))
     for line in summary_lines:

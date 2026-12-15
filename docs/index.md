@@ -113,6 +113,7 @@ guide/plots
 guide/plot-styling
 guide/metrics-and-tables
 guide/run-health
+guide/checks
 guide/suites
 guide/caching
 guide/kerchunk

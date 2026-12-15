@@ -54,6 +54,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from ocean_metrics.checks import UNEVALUATED, CheckRecord, builtin
 from ocean_metrics.config import INPUT_DRAWS
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.run_health import (
@@ -131,6 +132,18 @@ _FORCING_RANGES: dict[str, tuple[float, float]] = {
 
 #: The side a boundary file's variable names end with (``temp_south``).
 _SIDE_SUFFIX = re.compile(r"_(south|north|east|west)$")
+
+#: The check record (:meth:`InputHealth.checks`) each kind of problem is.
+_CHECK_OF_KIND = {
+    "nonfinite": "inputs.nonfinite",
+    "all_nan": "inputs.nonfinite",
+    "negative": "inputs.range",
+    "out_of_bounds": "inputs.range",
+    "copy": "inputs.copy",
+    "all_zero": "inputs.all_zero",
+    "constant": "inputs.constant",
+    "repeat": "inputs.repeat",
+}
 
 #: Severity order of :meth:`InputHealth.problems` kinds, most severe first.
 _SEVERITY = (
@@ -978,6 +991,7 @@ class InputHealth:
         self.test_mode = test_mode
         self._table: pd.DataFrame | None = None
         self._problems: list[dict] | None = None
+        self._checks: list[CheckRecord] | None = None
 
     def __repr__(self) -> str:
         return (
@@ -1189,6 +1203,7 @@ class InputHealth:
             add(
                 "all_nan",
                 f"{where} is NaN in every ocean cell, always.",
+                count=int(r.n_nonfinite),
                 magnitude=float(r.n_nonfinite),
             )
             return out
@@ -1249,6 +1264,91 @@ class InputHealth:
                 steps=int(r.n_repeats),
                 magnitude=float(r.n_repeats),
             )
+        return out
+
+    # ---- check records ------------------------------------------------------------
+
+    def checks(self) -> list[CheckRecord]:
+        r"""Return what the scan judged, as :class:`~ocean_metrics.checks.CheckRecord`\ s.
+
+        One record per :meth:`problems` entry, at its check's level
+        (:data:`~ocean_metrics.checks.BUILTIN_LEVELS`), and a ``pass`` record for each
+        check, source and variable that found nothing: ``inputs.nonfinite``,
+        ``inputs.range``, ``inputs.copy``, ``inputs.all_zero``, ``inputs.constant`` and
+        ``inputs.repeat``. A variable with no finite value is ``unevaluated`` for all
+        but the first. ``when`` is the span scanned (``month 1/month 12`` for a
+        climatology); the worst step is in ``where``.
+        """
+        if self._checks is None:
+            self._checks = self._make_checks()
+        return list(self._checks)
+
+    def _make_checks(self) -> list[CheckRecord]:
+        found: dict[tuple[str, str, str], list[dict]] = {}
+        for p in self.problems():
+            key = (_CHECK_OF_KIND[p["kind"]], p["source"], p["variable"])
+            found.setdefault(key, []).append(p)
+        out: list[CheckRecord] = []
+        for r in self.table().itertuples(index=False):
+            v, src = r.variable, r.source
+            when = (
+                r.first_time
+                if r.first_time == r.last_time
+                else f"{r.first_time}/{r.last_time}"
+            ) or None
+            name = f"{v} of {src}"
+            passes = {
+                "inputs.nonfinite": (0.0, f"{name} has no NaN or Inf ocean cells."),
+                "inputs.range": (
+                    r.worst_pct_bad,
+                    f"{name} is within its bounds ({r.bound}) in every ocean cell."
+                    if not r.worst_pct_bad
+                    else f"{name} is outside its bounds ({r.bound}) in "
+                    f"{format_value(r.worst_pct_bad)}% of ocean cells at worst, under "
+                    f"the {format_value(_PROBLEM_PCT)}% reported.",
+                ),
+                "inputs.copy": (0.0, f"{name} is not identical to another variable."),
+                "inputs.all_zero": (0.0, f"{name} is nonzero in every step."),
+                "inputs.constant": (0.0, f"{name} varies."),
+                "inputs.repeat": (
+                    0.0,
+                    f"{name} is never identical to the previous step.",
+                ),
+            }
+            no_value = r.all_nan_steps == r.n_steps
+            for check, (value, message) in passes.items():
+                hits = found.pop((check, src, v), [])
+                for p in hits:
+                    out.append(
+                        builtin(
+                            check,
+                            found=True,
+                            source=src,
+                            quantity=v,
+                            value=_problem_value(p),
+                            where={"time": p.get("time")},
+                            when=when,
+                            message=p["message"],
+                        )
+                    )
+                if hits:
+                    continue
+                record = builtin(
+                    check,
+                    found=False,
+                    source=src,
+                    quantity=v,
+                    value=None if no_value else value,
+                    when=when,
+                    message=(
+                        f"{name} has no finite value, so it was not checked."
+                        if no_value
+                        else message
+                    ),
+                )
+                if no_value:
+                    record = record.model_copy(update={"level": UNEVALUATED})
+                out.append(record)
         return out
 
     # ---- figures -----------------------------------------------------------------
@@ -1406,6 +1506,14 @@ class InputHealth:
                 y -= size * 1.5 / 72.0
             figures.append(fig)
         return figures
+
+
+def _problem_value(p: dict) -> float | None:
+    """Return the number a problem's check record judges: a count, a share or steps."""
+    for key in ("count", "worst_pct", "steps"):
+        if key in p:
+            return p[key]
+    return None
 
 
 def _extreme(r, which: str) -> str:
