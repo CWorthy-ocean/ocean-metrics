@@ -30,11 +30,14 @@ from ocean_metrics.cf import find_coord
 
 __all__ = [
     "ALONG_DIM",
+    "BIN_ANCHORS",
+    "STAMP_ATTR",
     "TIME_DEPTH_OVER",
     "EmptySelection",
     "NoValidData",
     "align",
     "axis_edges",
+    "bin_anchor_of",
     "clear_regridder_memo",
     "grid_of",
     "harmonize_longitude",
@@ -1709,6 +1712,18 @@ MIN_OVERLAP = 10
 #: Words a catalog ``period`` uses for an instantaneous product rather than a composite.
 _SNAPSHOT_PERIODS = ("snapshot", "instantaneous", "instant", "point")
 
+#: Where a period average's stamp falls in its period: :func:`axis_edges`' ``anchor``,
+#: and the values of a ROMS catalog entry's ``time_stamp``
+#: (:data:`ocean_metrics.roms.TIME_STAMP_KEY`).
+BIN_ANCHORS = ("start", "center", "end")
+
+#: Attribute of a time coordinate that declares where each stamp falls in its
+#: record's period, one of :data:`BIN_ANCHORS`. A reader that knows sets it --
+#: :mod:`ocean_metrics.roms` stamps averaged output at the middle of each window and
+#: says ``"center"`` -- and binning then takes it instead of guessing from the stamps
+#: (:func:`bin_anchor_of`).
+STAMP_ATTR = "ocean_metrics_stamp"
+
 
 def _axis_floats(da, axis: str, role: str) -> np.ndarray:
     """Return the axis' coordinate as float64 seconds (times), or its own units.
@@ -1781,7 +1796,26 @@ def axis_edges(values: np.ndarray, *, anchor: str = "center") -> np.ndarray:
         return np.concatenate([values, [values[-1] + step]])
     if anchor == "end":
         return np.concatenate([[values[0] - step], values])
-    raise ValueError(f"unknown anchor {anchor!r}; expected 'center', 'start' or 'end'")
+    raise ValueError(f"unknown anchor {anchor!r}; expected one of {list(BIN_ANCHORS)}")
+
+
+def bin_anchor_of(da, axis: str) -> str:
+    """Where ``da``'s stamps on ``axis`` fall in their periods (:data:`BIN_ANCHORS`).
+
+    The time coordinate's own :data:`STAMP_ATTR` when a reader declared it, else
+    :func:`infer_bin_anchor`'s reading of the stamps. The declaration wins because the
+    guess can be wrong for model output: a window that starts at noon has its middle
+    at midnight, which the guess takes for a window start.
+    """
+    declared = da[axis].attrs.get(STAMP_ATTR)
+    if declared is None:
+        return infer_bin_anchor(da[axis].values)
+    if declared not in BIN_ANCHORS:
+        raise ValueError(
+            f"the {axis!r} coordinate declares {STAMP_ATTR}={declared!r}, which is not "
+            f"one of {list(BIN_ANCHORS)}."
+        )
+    return declared
 
 
 def infer_bin_anchor(values) -> str:
@@ -2458,7 +2492,7 @@ def _match_by_mean(test, reference, tdim, rdim, tf, rf, bin_anchor, target="refe
         binned, bdim, bvals, binned_role = reference, rdim, rf, "reference"
 
     if bin_anchor == "auto":
-        bin_anchor = infer_bin_anchor(frame[fdim].values)
+        bin_anchor = bin_anchor_of(frame, fdim)
     edges = axis_edges(fvals, anchor=bin_anchor)
 
     # Snap both the stamps and the edges to a decimal lattice before comparing. A stamp
@@ -2558,15 +2592,16 @@ def _match_by_mean(test, reference, tdim, rdim, tf, rf, bin_anchor, target="refe
 def _match_by_containment(test, reference, tdim, rdim, tf, rf, bin_anchor):
     """Pair each reference instant with the test bin (period average) that contains it.
 
-    The test's stamps are read as bin labels — start or middle, as
-    :func:`infer_bin_anchor` reads off them, or ``bin_anchor`` if one was given — and
+    The test's stamps are read as bin labels — start or middle, as its time coordinate
+    declares or :func:`infer_bin_anchor` reads off them (:func:`bin_anchor_of`), or
+    ``bin_anchor`` if one was given — and
     the test is *not* averaged or shifted: the whole bin's value is taken. This is
     :func:`_match_by_mean`'s bin lookup run the other way round, for a finer-stepping
     instantaneous reference against a coarser period-averaged test. An instant outside
     every bin has no counterpart and is dropped, and said so.
     """
     if bin_anchor == "auto":
-        bin_anchor = infer_bin_anchor(test[tdim].values)
+        bin_anchor = bin_anchor_of(test, tdim)
     edges = axis_edges(tf, anchor=bin_anchor)
     pos = np.searchsorted(edges, rf, side="right") - 1
     keep = (pos >= 0) & (pos < tf.size)
