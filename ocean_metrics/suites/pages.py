@@ -2841,6 +2841,11 @@ def _fresh_module(name: str) -> Any:
     again, import-time code included. A package the calling program had imported
     before is its own and is left alone, and so is a helper outside the package: keep
     a project's checks in one package of their own.
+
+    No compiled copy (``__pycache__``) is written while it imports. Python trusts one
+    whose source still has the size and the whole-second modification time it was
+    compiled from, so a same-size edit made within that second (a script rewriting a
+    check) would run the old code while ``checks.json`` records the new file's sha256.
     """
     import sys
 
@@ -2850,9 +2855,12 @@ def _fresh_module(name: str) -> Any:
             del sys.modules[key]
     known = top in sys.modules
     importlib.invalidate_caches()
+    writes_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
     try:
         return importlib.import_module(name)
     finally:
+        sys.dont_write_bytecode = writes_bytecode
         # remembered even when this import failed (a log not there yet): the next run
         # must import the corrected package afresh, not keep the half-imported one
         new = sys.modules.get(top)
