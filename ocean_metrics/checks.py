@@ -36,10 +36,12 @@ __all__ = [
     "UNEVALUATED",
     "VERDICT_ORDER",
     "CheckRecord",
+    "as_json",
     "builtin",
     "describe",
     "judge",
     "verdict",
+    "writable",
     "write",
 ]
 
@@ -300,7 +302,7 @@ def as_json(record: CheckRecord) -> dict[str, Any]:
     return data
 
 
-def _writable(record: CheckRecord) -> CheckRecord:
+def writable(record: CheckRecord) -> CheckRecord:
     """Return ``record``, or a plain one in its place if it is not JSON.
 
     The stand-in keeps a ``stop`` (a gate must still see it) and is ``unevaluated``
@@ -326,19 +328,21 @@ def write(
     verdict: str | None,
     limits: dict[str, Any] | None,
     modes: dict[str, Any] | None = None,
+    hooks: list[dict[str, Any]] | None = None,
     complete: bool = True,
 ) -> None:
     """Write ``checks.json``: the verdict, the count per level, and every record.
 
     Records are listed worst first, in the order they were made within a level.
     ``limits`` names the limits that judged them; ``modes`` the run's test modes
-    (``smoke``, ``only``, ...), so a test-mode verdict is never read as a real one.
+    (``smoke``, ``only``, ...), so a test-mode verdict is never read as a real one;
+    ``hooks`` the project checks that ran (their call, file and the file's sha256).
     ``complete=False`` marks a file written before the run finished: a run that dies
     leaves that, not the last run's verdict. A record that cannot be written as JSON
     (an object a check put in its ``where``) is written as an ``unevaluated`` record
     saying so, so one bad record never costs the others.
     """
-    records = [_writable(r) for r in records]
+    records = [writable(r) for r in records]
     order = sorted(
         range(len(records)),
         key=lambda i: -VERDICT_ORDER.index(records[i].level or UNEVALUATED),
@@ -352,6 +356,7 @@ def write(
         "counts": counts,
         "limits": limits,
         "modes": modes,
+        "hooks": hooks or [],
         "checks": [records[i].model_dump(mode="json") for i in order],
     }
     text = json.dumps(payload, indent=2, allow_nan=False)

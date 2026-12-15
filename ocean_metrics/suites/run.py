@@ -536,8 +536,9 @@ class SuiteResult:
     checks: list[Any] = _dc_field(default_factory=list)
     #: The worst level of :attr:`checks` (:func:`ocean_metrics.checks.verdict`):
     #: ``pass``, ``info``, ``report``, ``unevaluated`` or ``stop``. ``None`` when the
-    #: suite has no check page (``health:``, ``rivers:``, ``inputs:``), or nothing ran
-    #: (``list_only``). Separate from :attr:`exit_code`, which says whether pages drew.
+    #: suite has no check page (``health:``, ``rivers:``, ``inputs:``, ``check:``), or
+    #: nothing ran (``list_only``). Separate from :attr:`exit_code`, which says whether
+    #: pages drew.
     verdict: str | None = None
     #: ``checks.json`` in the report directory: the verdict and every record.
     checks_file: Path | None = None
@@ -1518,7 +1519,9 @@ def run_suite(
                 if p.kind == "section":
                     print(f"{i:2d}. [section] {p.title}")
                     continue
-                if p.cache:
+                if p.kind == "check":
+                    cache_note = f"calls {p.kwargs['call']}"
+                elif p.cache:
                     cache_note = "cache"
                 elif not suite.cache:
                     cache_note = "no-cache (cache: false)"
@@ -1635,6 +1638,7 @@ def run_suite(
                     verdict=None,
                     limits=_LIMITS_INFO,
                     modes=modes or None,
+                    hooks=run_context.get("hooks"),
                     complete=False,
                 )
 
@@ -1818,6 +1822,7 @@ def run_suite(
             verdict=verdict,
             limits=_LIMITS_INFO,
             modes=modes or None,
+            hooks=run_context.get("hooks"),
         )
         finished["done"] = True
         for line in _check_lines(verdict, records):

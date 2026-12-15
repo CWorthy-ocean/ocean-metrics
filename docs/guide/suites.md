@@ -164,7 +164,7 @@ pages drew, not what the checks found: that is the verdict in `checks.json` (see
     figures/NN_<title>.png
     metrics/<name>.csv  one row per comparison (and one CSV per table page)
     manifest.json       the expanded pages, each page's outcome, time and peak memory
-    checks.json         the verdict and every check record of the health, rivers and inputs pages
+    checks.json         the verdict and every check record of the health, rivers, inputs and check pages
     run.log             everything printed, with tracebacks of skipped pages
     suite.yaml          a copy of the suite
     refs/, run_info/    the model reference and C-Star files the report was drawn from
@@ -339,6 +339,19 @@ the run's dates with `window: run`.
 Pages with the same source and time share one scan. The tables are also written as CSVs,
 and each scan's check records go into `checks.json` once ([Checks and the
 verdict](checks.md)).
+
+#### The `check:` page
+
+```yaml
+- title: "CFL hotspots near the open boundaries"
+  check: {call: "halifax_checks.cfl:hotspots", args: {log: "{logs}/roms.out"}}
+```
+
+Runs a project's own check: the function named by `call` (`"package.module:function"`,
+imported from an installed package or a folder on `sys.path`) is called with `args` as
+keyword arguments, and the check records it returns are drawn as a table and judged with
+the rest. `args` take `{placeholders}` like any page. See [Adding a
+check](checks.md#adding-a-check).
 
 #### The `section:` page
 
