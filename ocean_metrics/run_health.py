@@ -101,7 +101,8 @@ __all__ = ["HEALTH_DRAWS", "HEALTH_VERSION", "RunHealth", "health"]
 #: 4: per-rule counts (``rule_counts``); the rules come from the limits file.
 #: 5: netCDF-3 output read through a reference keeps its zeros, which read as NaN and
 #: were counted as non-finite (:func:`ocean_metrics.build._netcdf3_fills`).
-HEALTH_VERSION = 5
+#: 6: a boundary-layer depth is bounded by the deepest water column around its cell.
+HEALTH_VERSION = 6
 
 #: About how many bytes of one variable a scan block holds: the unit a health step
 #: reads and reduces at a time, one per thread (:func:`_workers`).
@@ -112,9 +113,19 @@ TEST_MODE_BANNER = (
     "Test mode: values are not physical (grid strided, restarts thinned)."
 )
 
-#: Variables never scanned: ROMS's barotropic work arrays, river masks and the clock.
+#: Variables never scanned: ROMS's barotropic work arrays, the implicit free surface's
+#: solver state, river masks and the clock.
 _SKIP = frozenset(
     {
+        "fs_delta",
+        "fs_gru",
+        "fs_grv",
+        "fs_mgcu",
+        "fs_mgcv",
+        "fs_mge0",
+        "fs_qd",
+        "fs_udu",
+        "fs_udv",
         "DU_avg1",
         "DV_avg1",
         "DU_avg2",
@@ -132,17 +143,17 @@ _SKIP = frozenset(
     }
 )
 
-#: Variables for which a negative value is ordinary; every other one is a concentration.
-_NOT_CONCENTRATION = frozenset(
-    {"temp", "salt", "u", "v", "zeta", "ubar", "vbar", "hbls", "hbbl"}
-)
-
-#: The boundary-layer depths (m), bounded below by 0 and above by the local depth ``h``:
-#: a bound no ``ranges:`` rule can state, so they are counted against it and their share
-#: outside is judged by the ``checks:`` entry :data:`_LAYER_CHECK`.
+#: The boundary-layer depths (m), bounded below by 0 and above by the deepest water
+#: column around their cell (:func:`_layer_bound`): a bound no ``ranges:`` rule can
+#: state, so they are counted against it and their share outside is judged by the
+#: ``checks:`` entry :data:`_LAYER_CHECK`.
 _LAYER_DEPTHS = ("hbls", "hbbl")
-#: The limits entry that judges a boundary-layer depth's share of cells outside 0 to h.
+#: The limits entry that judges a boundary-layer depth's share of cells outside its bound.
 _LAYER_CHECK = "health.layer_depth"
+#: How far past the deepest water column around it (as a fraction of that depth) a
+#: boundary-layer depth may be: rounding, and the free surface moving between the step
+#: KPP ran and the restart, no more.
+_LAYER_SLACK = 0.01
 
 #: Depth (m) below which a cell counts as deep water for the deep means.
 _DEEP_M = 1000.0
@@ -668,13 +679,40 @@ def _step_key(
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def _layer_bad(x, h):
-    """Return the boolean of the boundary-layer depths ``x`` outside 0 to ``h``.
+def _layer_bound(run: _Run, zeta: np.ndarray) -> np.ndarray:
+    """Return how deep a boundary layer may reach at each rho point, in m.
 
-    ``h`` is the local depth, broadcastable against ``x``. NaN is neither in nor out
-    here: the caller counts it apart.
+    KPP bounds a column's ``hbls`` and ``hbbl`` by its water depth ``h + zeta``, then
+    smooths them with their eight neighbors (ucla-roms' ``lmd_kpp_smooth_hbl.h``, with
+    no bound after), so a shallow cell beside deeper water may hold a layer deeper than
+    itself. The bound is the deepest water column of the cell and its ocean neighbors,
+    with :data:`_LAYER_SLACK`; ``zeta`` is the step's free surface. A cell of the
+    domain's outer ring is given its inward neighbor's value (``lmd_kpp_tile.h``), so
+    it takes that neighbor's bound too.
     """
-    return (x < 0) | (x > h)
+    depth = np.where(run.mask, run.h + np.nan_to_num(zeta), -np.inf)
+    padded = np.pad(depth, 1, constant_values=-np.inf)
+    deepest = depth.copy()
+    ny, nx = depth.shape
+    for di in range(3):
+        for dj in range(3):
+            np.maximum(deepest, padded[di : di + ny, dj : dj + nx], out=deepest)
+    if ny > 1:  # rows first, so a corner takes its diagonal neighbor's through both
+        np.maximum(deepest[0], deepest[1], out=deepest[0])
+        np.maximum(deepest[-1], deepest[-2], out=deepest[-1])
+    if nx > 1:
+        np.maximum(deepest[:, 0], deepest[:, 1], out=deepest[:, 0])
+        np.maximum(deepest[:, -1], deepest[:, -2], out=deepest[:, -1])
+    return deepest * (1.0 + _LAYER_SLACK)
+
+
+def _layer_bad(x, bound):
+    """Return the boolean of the boundary-layer depths ``x`` outside 0 to ``bound``.
+
+    ``bound`` is :func:`_layer_bound`'s, broadcastable against ``x``. NaN is neither in
+    nor out here: the caller counts it apart.
+    """
+    return (x < 0) | (x > bound)
 
 
 def _rules_of(limits: Limits, name: str) -> list[tuple[str, Rule]]:
@@ -806,7 +844,8 @@ def _block_stats(
     """Return one block's statistics of variable ``name``, and its finite-ocean mask.
 
     ``x`` is the block (levels ``offset`` on, for a 3-D one), ``ok`` the ocean mask of
-    its points, ``h`` the bottom depth on them (``None`` where no rule needs it);
+    its points, ``h`` the bottom depth on them (``None`` where no rule needs it), or for
+    a boundary-layer depth its bound (:func:`_layer_bound`);
     ``geometry`` is the block's ``(volume, deep volume)`` for a 3-D rho variable,
     whose volume integrals are then kept too. ``rules`` are the variable's
     ``(level, rule)`` pairs, counted into ``"rules"``
@@ -870,10 +909,16 @@ def _to_rho(x: np.ndarray, axis: int) -> np.ndarray:
 
 
 def _scan_block(
-    run: _Run, step, unit: tuple[str, ...], levels: slice | None, geometry: tuple
+    run: _Run,
+    step,
+    unit: tuple[str, ...],
+    levels: slice | None,
+    geometry: tuple,
+    layer: np.ndarray | None = None,
 ) -> tuple[dict[str, dict], dict[str, float]]:
     """Read and reduce one block of levels of the variables of ``unit``.
 
+    ``layer`` is the step's :func:`_layer_bound`, for a boundary-layer depth.
     Returns ``(stats, extras)``: :func:`_block_stats` per variable, and the block's
     share of the kinetic energy (``u``, ``v``) or of the CDR difference (a tracer and
     its ``_ALT_CO2`` twin).
@@ -886,9 +931,13 @@ def _scan_block(
         x = _read(run, step, name, levels)
         geom = (volume, deep) if kind == "rho3" else None
         rules = run.rules.get(name, [])
-        # the bottom depth only where a rule's where: or the layer-depth bound needs it
-        needs_h = name in _LAYER_DEPTHS or any(r.where is not None for _, r in rules)
-        h = run.bottom(kind) if needs_h else None
+        # a boundary-layer depth's bound; else the bottom depth, if a where: needs it
+        if name in _LAYER_DEPTHS:
+            h = layer
+        elif any(r.where is not None for _, r in rules):
+            h = run.bottom(kind)
+        else:
+            h = None
         stats[name], fin = _block_stats(
             name, x, run.ocean(kind), h, offset, geom, rules
         )
@@ -942,6 +991,11 @@ def _scan_step(run: _Run, step, stamp: pd.Timestamp, zeta: np.ndarray) -> pd.Dat
     variable. Only candidate pairs of copies are read a second time.
     """
     geometry = _geometry(run, zeta)
+    layer = (
+        _layer_bound(run, zeta)
+        if any(name in _LAYER_DEPTHS for name in run.standard)
+        else None
+    )
     nz = run.ds.sizes[run.s_dim]
     jobs = [
         (unit, levels)
@@ -950,7 +1004,7 @@ def _scan_step(run: _Run, step, stamp: pd.Timestamp, zeta: np.ndarray) -> pd.Dat
     ]
 
     def scan(job):
-        return _scan_block(run, step, *job, geometry)
+        return _scan_block(run, step, *job, geometry, layer)
 
     # a store chunked a whole variable at a time cannot be read in smaller blocks:
     # fewer threads then, so that they still hold about one variable between them
@@ -1145,8 +1199,8 @@ def health(
         levels of the records. ``None`` is the shipped defaults
         (:func:`ocean_metrics.limits.load`). A cached restart is reused only for the
         rules it was counted against (their bounds and ``where``, for every variable:
-        a restart is cached whole), and for the bottom depth when a rule has a
-        ``where``.
+        a restart is cached whole), and for the bottom depth and mask when a rule has
+        a ``where`` or a boundary-layer depth is scanned.
     """
     from ocean_metrics import cache as _cache
     from ocean_metrics import catalog, sources
@@ -1157,10 +1211,15 @@ def health(
     run = _open_run(ds, ref.metadata)
     run.rules = {name: _rules_of(limits, name) for name in run.standard}
     rules_key = limits.fingerprint("ranges", list(run.standard))
-    if any(r.where is not None for rules in run.rules.values() for _, r in rules):
-        # a where: rule's counts depend on the bottom depth too, which the catalog's
-        # fingerprint does not see (a grid file corrected in place)
-        bottom = hashlib.sha256(np.ascontiguousarray(run.h).tobytes()).hexdigest()
+    if any(n in _LAYER_DEPTHS for n in run.standard) or any(
+        r.where is not None for rules in run.rules.values() for _, r in rules
+    ):
+        # a where: rule's counts, and a boundary-layer depth's, depend on the bottom
+        # depth and the mask too, which the catalog's fingerprint does not see (a grid
+        # corrected in place)
+        grid = hashlib.sha256(np.ascontiguousarray(run.h).tobytes())
+        grid.update(np.ascontiguousarray(run.mask).tobytes())
+        bottom = grid.hexdigest()
         rules_key = f"{rules_key}:{bottom[:16]}"
     scan = None  # reopened in blocks only once a step is not in the cache
     times = run.ds.indexes[run.tdim]
@@ -1646,12 +1705,13 @@ class RunHealth:
             "n_in": 0,
         }
         if variable in _LAYER_DEPTHS:
-            # no ranges: rule can say "below the local depth": its share is judged here
+            # no ranges: rule can say "deeper than the water around it": judged here
             layer = self.limits.check_for(_LAYER_CHECK)
             if layer is None:
                 raise ValueError(
                     f"limits: checks: {_LAYER_CHECK} is missing: it judges the share of "
-                    "cells where a boundary-layer depth is outside 0 to the local depth"
+                    "cells where a boundary-layer depth is outside 0 to the water depth "
+                    "around it"
                 )
             out["level"] = layer.level(out["worst_pct"])
         if rules:
@@ -1737,7 +1797,10 @@ class RunHealth:
             say = (
                 f"; {ev['level']} when {rule.text()}"
                 if rule is not None
-                else "; a boundary-layer depth must lie between 0 and the local depth"
+                else (
+                    "; a boundary-layer depth must lie between 0 and the deepest water "
+                    "column around it"
+                )
             )
             out.append(
                 {
@@ -2048,7 +2111,7 @@ class RunHealth:
         where = {"time": _day(ev["time"])}
         if ev["rule"] is not None:
             where.update(self._range_place(variable, ev))
-        else:  # a boundary-layer depth: the maximum is the one past the local depth
+        else:  # a boundary-layer depth: its deepest, not always the cell past its bound
             row = self.table().set_index("variable").loc[variable]
             where.update({k: row[f"max_{k}"] for k in ("lon", "lat", "depth")})
         return record(
@@ -2166,11 +2229,13 @@ class RunHealth:
         neg = sorted(of("negative"), key=lambda p: -p["worst_pct"])
         if neg:
             table = self.table()
-            n_tracers = int(
-                sum(
-                    1
-                    for v in table["variable"]
-                    if v not in _NOT_CONCENTRATION and not is_ph(v)
+            # a tracer is what its limits judge as a concentration: never below zero
+            n_tracers = sum(
+                1
+                for v in table["variable"]
+                if v not in _LAYER_DEPTHS
+                and any(
+                    r.is_nonnegative() for _, r in self.limits.range_for(v)[1].rules()
                 )
             )
             items = [sticky(f"{p['variable']} {_pct(p['worst_pct'])}%") for p in neg]
@@ -2706,10 +2771,10 @@ def _bound_text(variable: str, limits: Limits) -> str:
     """Return the bound a variable's "bad" count is measured against, short.
 
     :func:`_limit_bound_text` of its ``ranges`` limit; a boundary-layer depth lies
-    between 0 and the local depth.
+    between 0 and the deepest water column around it (:func:`_layer_bound`).
     """
     if variable in _LAYER_DEPTHS:
-        return "0 to depth"
+        return "0 to depth nearby"
     return _limit_bound_text(limits.range_for(variable)[1])
 
 

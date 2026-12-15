@@ -186,6 +186,10 @@ class Rule(BaseModel):
             math.inf if self.above is None else self.above,
         )
 
+    def is_nonnegative(self) -> bool:
+        """Whether this is "not below zero" alone, anywhere: a concentration's rule."""
+        return self.below == 0 and self.above is None and self.where is None
+
     def counted(self) -> dict[str, Any]:
         """Return what a cell count depends on: the bounds and ``where``, not the rest.
 
@@ -274,8 +278,7 @@ class RangeVerdict:
     @property
     def negative(self) -> bool:
         """Whether the deciding rule is "not below zero" alone: a negative value."""
-        r = self.rule
-        return r is not None and r.below == 0 and r.above is None and r.where is None
+        return self.rule is not None and self.rule.is_nonnegative()
 
 
 def _rules(value: Any) -> Any:

@@ -1,0 +1,1 @@
+Run health no longer reports a boundary-layer depth (`hbls`, `hbbl`) as deeper than the water where a shallow cell lies beside deeper ones: ROMS' KPP smooths it across neighboring cells, so it is now bounded by the deepest water column, free surface included, of the cell and the eight around it.

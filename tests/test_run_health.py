@@ -640,7 +640,7 @@ def test_integrity_table_merges_bad_columns_and_cuts_nothing():
     assert not any(" / " in t for t in texts)  # the latest percentage is one number
     assert "MARBL_ABIO_PH_SURF" in texts and "MARBL_ABIO_ALK_SURF" in texts
     assert "all NaN" in texts  # an entirely-NaN field says so
-    assert "≥ 0" in texts and "0 to depth" in texts
+    assert "≥ 0" in texts and "0 to depth nearby" in texts
     for _, fig in pages:
         assert not _inside(fig)
         assert fig.get_size_inches()[1] <= run_health._FIG_MAX_H
