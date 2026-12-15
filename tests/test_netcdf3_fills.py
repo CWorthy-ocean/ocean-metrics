@@ -151,7 +151,8 @@ def _ucla_cdf5(path):
     ds.attrs.update(hc=20.0, Vtransform=2, theta_s=5.0, theta_b=1.0)
     # as ROMS writes it: no _FillValue (xarray would otherwise declare NaN)
     encoding = {name: {"_FillValue": None} for name in ds.variables}
-    ds.to_netcdf(path, format="NETCDF3_64BIT_DATA", encoding=encoding)
+    # engine named: xarray before 2026.12 refuses to choose one for CDF-5
+    ds.to_netcdf(path, format="NETCDF3_64BIT_DATA", engine="netcdf4", encoding=encoding)
     return path, temp, mask
 
 
