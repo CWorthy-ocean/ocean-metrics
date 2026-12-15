@@ -82,6 +82,7 @@ _REPORT_ARTIFACTS = (
     "run_info",
     "manifest.json",
     "checks.json",
+    "limits.yaml",
     "run.log",
     "suite.yaml",
 )
@@ -289,8 +290,9 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
             ready, entry["ref"], grid=entry.get("grid"), min_age=min_age, **kwargs
         )
         # ``label:`` is how figures name this source (entry metadata, read by
-        # ``ocean_metrics.catalog.source_label``); left out when the suite has none
-        meta = {"label": entry["label"]} if entry.get("label") else {}
+        # ``ocean_metrics.catalog.source_label``) and ``reference_date:`` the epoch of
+        # its time axis; each left out when the suite has none
+        meta = {k: entry[k] for k in ("label", "reference_date") if entry.get(k)}
         add_source(cat, entry["name"], ref, **meta)
         rebuilt.append(entry["name"])
         note = f" ({len(replaced)} replaced by a later segment)" if replaced else ""
@@ -800,6 +802,7 @@ def _write_manifest(
     run_info: dict[str, Any] | None = None,
     modes: dict[str, Any] | None = None,
     problems: list[PageProblem] | None = None,
+    limits: dict[str, Any] | None = None,
 ) -> None:
     import ocean_metrics
     from ocean_metrics import cache as _cache
@@ -816,8 +819,9 @@ def _write_manifest(
         # ordinary full run
         "modes": modes,
         "problems": [asdict(p) for p in problems or []],
-        # what judged the check records in checks.json
-        "limits": _LIMITS_INFO,
+        # the limits that judged the check records in checks.json: the site file and
+        # its sha256 (null for the defaults alone), and the shipped defaults' sha256
+        "limits": limits,
         # The cover page's content (see ocean_metrics.suites.cover.RunInfo.as_dict).
         "run_info": run_info,
         # What the suite asked of report.pdf's rasters, and whether the Ghostscript
@@ -839,12 +843,6 @@ def _write_manifest(
         ],
     }
     path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
-
-
-#: What judged a run's check records, as recorded in ``manifest.json`` and
-#: ``checks.json``: the levels built into each check (``file`` and ``sha256`` are for a
-#: limits file).
-_LIMITS_INFO: dict[str, Any] = {"profile": "built-in", "file": None, "sha256": None}
 
 
 def _check_lines(verdict: str | None, records: list[Any]) -> list[str]:
@@ -924,8 +922,8 @@ def _resolve_catalog_dirs(entries: list[str], suite_path: Path) -> list[Path]:
     return resolved
 
 
-def _resolve_cache_dir(entry: str | None, suite_path: Path) -> Path | None:
-    """Resolve a suite's ``cache_dir:`` entry to an absolute directory, or ``None``.
+def _resolve_suite_path(entry: str | None, suite_path: Path) -> Path | None:
+    """Resolve a suite's ``cache_dir:`` or ``limits:`` entry to an absolute path.
 
     Same rule as :func:`_resolve_catalog_dirs`: a relative entry resolves against
     ``suite_path``'s own directory, not the working directory, so the suite means
@@ -1381,7 +1379,12 @@ def run_suite(
             if resolved not in catalog._added_dirs:
                 catalog.add_search_path(resolved)
 
-        cache_dir = _resolve_cache_dir(suite.cache_dir, path)
+        # read before anything is computed, so a bad limits file costs nothing
+        from ocean_metrics import limits as _limits
+
+        limits = _limits.load(_resolve_suite_path(suite.limits, path))
+
+        cache_dir = _resolve_suite_path(suite.cache_dir, path)
         if cache_dir is not None:
             from ocean_metrics import cache
 
@@ -1598,7 +1601,10 @@ def run_suite(
             refresh=refresh_info,
             run_info=info.as_dict() if info else None,
             modes=modes or None,
+            limits=limits.info(),
         )
+        # the limits in force, kept with the report that they judged
+        (report_dir / "limits.yaml").write_text(limits.to_yaml(), encoding="utf-8")
         from ocean_metrics import checks as _checks
 
         # what a run that dies leaves: no verdict, never the last run's
@@ -1607,7 +1613,7 @@ def run_suite(
             checks_path,
             [],
             verdict=None,
-            limits=_LIMITS_INFO,
+            limits=limits.info(),
             modes=modes or None,
             complete=False,
         )
@@ -1625,6 +1631,7 @@ def run_suite(
             "joins": lambda: cover.segment_starts(suite, path),
             "objects": {},
             "checks": {},
+            "limits": limits,
         }
 
         def keep_what_was_found() -> None:
@@ -1634,9 +1641,9 @@ def run_suite(
                 found = [r for f in run_context["checks"].values() for r in f]
                 _checks.write(
                     checks_path,
-                    [_checks.judge(r) for r in found],
+                    [_checks.judge(r, limits) for r in found],
                     verdict=None,
-                    limits=_LIMITS_INFO,
+                    limits=limits.info(),
                     modes=modes or None,
                     hooks=run_context.get("hooks"),
                     complete=False,
@@ -1811,16 +1818,26 @@ def run_suite(
             run_info=info.as_dict() if info else None,
             modes=modes or None,
             problems=problems,
+            limits=limits.info(),
         )
         records = [r for found in run_context["checks"].values() for r in found]
-        records = [_checks.judge(r) for r in records]
+        records = [_checks.judge(r, limits) for r in records]
         has_checks = any(p.kind in _pages.CHECK_KINDS for p in expanded)
+        unused = limits.unused()
+        if unused and has_checks:
+            # A misspelled name in the site file judges nothing and says nothing; a
+            # profile shared by several suites also holds entries this one never
+            # needs, so this is a line in the log, not a warning.
+            print(
+                f"limits: entries of {limits.info()['file']} that judged nothing in "
+                f"this run: {', '.join(unused)}"
+            )
         verdict = _checks.verdict(records) if has_checks else None
         _checks.write(
             checks_path,
             records,
             verdict=verdict,
-            limits=_LIMITS_INFO,
+            limits=limits.info(),
             modes=modes or None,
             hooks=run_context.get("hooks"),
         )

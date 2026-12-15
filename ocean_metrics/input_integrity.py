@@ -7,7 +7,19 @@ every source: what range does it span, is any of it NaN, negative or outside wha
 physically plausible, is it all zero or the same everywhere, is it a copy of another
 variable of the file. It is the input-side twin of :func:`ocean_metrics.health` (which
 does the same for a run's output): no observations are involved, only the file against
-itself and against a plausible range.
+itself and against the limits.
+
+**Limits.** What is plausible is data, not code: each variable's ``ranges:`` entry in
+the :class:`~ocean_metrics.limits.Limits` given as ``limits`` (the shipped
+``limits.yaml`` by default, with a site profile's entries over it) has info, report and
+stop rules. The scan applies every rule to every ocean cell of every scanned step and
+counts, per rule, the cells it counts (all, or those its ``where`` keeps by the depth of
+the bottom) and how many are outside it. A rule applies when its worst share of cells
+outside, over the steps, is more than its ``share_pct``; a variable's range level is
+the most severe level with a rule that applies. ``bound`` is the report rules in
+words, and ``pct_bad`` the share of cells outside any report or stop rule (of all ocean
+cells). The other checks (NaN, copy, all zero, constant, repeat) are
+judged by the ``checks:`` entries of the same limits.
 
 Each variable is read a time step (or a few) at a time, and for a 3-D field a block of
 levels at a time, and reduced in numpy -- never held whole: a month of hourly 2-D
@@ -27,7 +39,7 @@ with no mask is scanned over every cell, and the figure says so.
 **Per-variable cache.** A forcing file does not change once written, so each variable's
 per-step table is kept under :mod:`ocean_metrics.cache`'s ``inputs`` kind and a re-run of
 the suite reads none of the data again. The key is :data:`INPUT_VERSION`, the source's
-catalog fingerprint, the scanned steps, the variable's bound and units (they are
+catalog fingerprint, the scanned steps, the variable's range rules and units (they are
 baked into the counts), the source file's size and modification time where it is known,
 and a hash of a content sample: a 64 x 64 window at each end of the field, at the first,
 middle and last scanned step and the first and last level. A cache hit reads only that
@@ -44,7 +56,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 import textwrap
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -54,29 +65,36 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ocean_metrics.checks import UNEVALUATED, CheckRecord, builtin
+from ocean_metrics.checks import UNEVALUATED, CheckRecord, judge
 from ocean_metrics.config import INPUT_DRAWS
+from ocean_metrics.limits import (
+    Limit,
+    Limits,
+    Rule,
+    computed_cells,
+    count_cells,
+    resolve,
+)
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.run_health import (
-    _ABS_LIMITS,
     _FIG_MAX_H,
     _INTEGRITY_PT,
-    _LAYER_DEPTHS,
-    _PH_RANGE,
-    _PROBLEM_PCT,
-    _RANGES,
     _SKIP,
     _TITLE_IN,
     _combine,
     _day,
     _draw_grid,
     _draw_title,
-    _is_ph,
     _lay_out,
+    _limit_bound_text,
     _lonlat,
     _meters,
     _mid_lon,
     _minus,
+    _missing_inside,
+    _not_computed_finding,
+    _not_computed_flag,
+    _not_computed_steps,
     _workers,
 )
 from ocean_metrics.units import display
@@ -98,40 +116,10 @@ _TITLE_WRAP = 70
 
 #: Bumped when the statistics a scan records, or how they are computed, change, so a
 #: cached variable from before is not served as one from after. Part of every key.
-INPUT_VERSION = 2
-
-#: Inclusive ``(low, high)`` plausible range of the variables only forcing files carry
-#: (the tracers and physics ROMS output also has are bounded by
-#: :mod:`ocean_metrics.run_health`'s tables). ``inf`` is no bound on that side. A
-#: value outside is suspicious, not proven wrong: a unit slip or a corrupt cell.
-#:
-#: * ``Tair`` -60..60 degC, ``qair`` 0..0.05 kg/kg, ``swrad`` 0..1500 and ``lwrad``
-#:   0..800 W/m2, ``uwnd``/``vwnd`` within 50 m/s: the surface-physics file.
-#: * ``rain``, ``dust``, ``iron``, ``nox`` and ``nhy``/``nhx`` are fluxes, never
-#:   negative.
-#: * ``xco2`` and ``pco2_air`` 150..1000 (umol/mol, uatm): atmospheric CO2.
-#: * ``sss`` 0..42 PSU: the salinity restoring field.
-_FORCING_RANGES: dict[str, tuple[float, float]] = {
-    "Tair": (-60.0, 60.0),
-    "qair": (0.0, 0.05),
-    "rain": (0.0, math.inf),
-    "swrad": (0.0, 1500.0),
-    "lwrad": (0.0, 800.0),
-    "uwnd": (-50.0, 50.0),
-    "vwnd": (-50.0, 50.0),
-    "dust": (0.0, math.inf),
-    "iron": (0.0, math.inf),
-    "nox": (0.0, math.inf),
-    "nhy": (0.0, math.inf),
-    "nhx": (0.0, math.inf),
-    "xco2": (150.0, 1000.0),
-    "pco2_air": (150.0, 1000.0),
-    "pco2_air_alt": (150.0, 1000.0),
-    "sss": (0.0, 42.0),
-}
-
-#: The side a boundary file's variable names end with (``temp_south``).
-_SIDE_SUFFIX = re.compile(r"_(south|north|east|west)$")
+#: 3: the counts are per rule of the limits file (``rule_counts``), not one bound.
+#: 4: cells holding a ranges entry's ``missing_value`` are counted apart (``n_missing``).
+#: 5: and those off the domain's edge ring (``n_missing_inside``, ``n_ocean_inside``).
+INPUT_VERSION = 5
 
 #: The check record (:meth:`InputHealth.checks`) each kind of problem is.
 _CHECK_OF_KIND = {
@@ -175,8 +163,12 @@ _COLUMNS = (
     "n_fin",
     "n_nan",
     "n_inf",
+    "n_missing",
+    "n_missing_inside",
+    "n_ocean_inside",
     "n_neg",
     "n_bad",
+    "rule_counts",
     "n_nonzero",
     "pct_neg",
     "pct_bad",
@@ -208,34 +200,25 @@ _ROUNDOFF = 1e-6
 # Bounds
 
 
-def bounds(variable: str) -> tuple[float, float]:
-    """Return the inclusive ``(low, high)`` plausible range of ``variable``.
+def bounds(variable: str, limits: Limits | None = None) -> tuple[float, float]:
+    """Return the inclusive ``(low, high)`` of ``variable``'s first report rule.
 
-    A boundary file's side suffix (``temp_south``) is ignored. Looked up in the
-    forcing-only table, then in the bounds :func:`ocean_metrics.health` applies to output
-    (temperature, salinity, velocities, free surface, pH); any other variable is a
-    concentration, bounded below by zero. ``inf`` is no bound on that side.
+    The rules are the variable's ``ranges:`` entry in ``limits`` (``None``: the shipped
+    defaults); a boundary file's side suffix (``temp_south``) is ignored. ``-inf`` or
+    ``inf`` is no bound on that side, and a variable with no report rule is
+    ``(-inf, inf)``.
     """
-    base = _SIDE_SUFFIX.sub("", variable)
-    if base in _FORCING_RANGES:
-        return _FORCING_RANGES[base]
-    if base in _RANGES:
-        return _RANGES[base]
-    if base in _ABS_LIMITS:
-        return (-_ABS_LIMITS[base], _ABS_LIMITS[base])
-    if _is_ph(base):
-        return _PH_RANGE
-    if base in _LAYER_DEPTHS:
-        return (0.0, math.inf)
-    return (0.0, math.inf)
+    limit = resolve(limits).range_for(variable)[1]
+    return limit.report_bounds()
 
 
-def _bound_text(variable: str) -> str:
-    """Return the bound a variable's "bad" percentage is measured against, short."""
-    low, high = bounds(variable)
-    if math.isinf(high):
-        return "≥ 0" if low == 0 else f"≥ {_minus(low)}"
-    return f"{_minus(low)} to {_minus(high)}"
+def _bound_text(limit: Limit) -> str:
+    """Return the rules a variable's "bad" percentage is measured against, short.
+
+    :func:`ocean_metrics.run_health._limit_bound_text`: a line for what the report rules
+    allow, then a line per stop rule, so the table's column stays narrow.
+    """
+    return _limit_bound_text(limit) or "no report limit"
 
 
 # --------------------------------------------------------------------------------------
@@ -271,6 +254,7 @@ class _Source:
     lon: np.ndarray | None
     lat: np.ndarray | None
     depth: tuple | None  # (h, sigma_r, Cs_r, hc, Vtransform, s_dim), or None
+    bottom: np.ndarray | None = None  # h, the depth of the bottom (eta_rho, xi_rho)
     thinned: bool = False
     #: Each variable cut to the scanned steps, ``{std: (array, start)}``; see
     #: :func:`_array`.
@@ -429,6 +413,7 @@ def _open_source(entry: dict, time, max_steps: int | None) -> _Source:
         lon=lon,
         lat=lat,
         depth=depth,
+        bottom=h,
         thinned=thinned,
     )
 
@@ -552,16 +537,29 @@ def _read(src: _Source, v: _Var, step: slice | None, levels: slice | None):
 
 
 def _stats(
-    x: np.ndarray, ok: np.ndarray, bound: tuple[float, float], offset: int
+    x: np.ndarray,
+    ok: np.ndarray,
+    rules: list[tuple[str, Rule]],
+    h: np.ndarray | None,
+    offset: int,
+    missing: float | None = None,
 ) -> dict[str, Any]:
     """Return the statistics of one step's block ``x`` over its ocean points ``ok``.
 
     ``x`` is ``([levels], eta, xi)``; ``ok`` its ocean mask, ``(eta, xi)``. Minimum and
     maximum carry their index in the whole variable (``offset`` levels added).
+
+    ``rules`` are the variable's ``(level, rule)`` pairs and ``h`` the depth of the
+    bottom on the same points (``None``: unknown). ``rule_counts`` has one ``[n_out,
+    n_in]`` row per rule: the finite ocean cells the rule counts (all of them, or those
+    its ``where`` keeps) and how many of those are outside it. A rule with a ``where``
+    and no ``h`` counts ``[0, 0]`` (:func:`ocean_metrics.limits.count_cells`). ``n_bad``
+    is the cells outside any report or stop rule. A cell holding ``missing`` (the
+    variable's ``missing_value``) is in ``n_missing`` (``n_missing_inside`` off the
+    edge ring, of ``n_ocean_inside`` ocean cells there) and in no other statistic.
     """
-    low, high = bound
-    fin = np.isfinite(x)
-    fin &= ok
+    fin, unset = computed_cells(x, ok, missing)
+    counts, n_bad = count_cells(rules, x, fin, h)
     n_ok = int(ok.sum()) * (x.size // ok.size)
     n_fin = int(np.count_nonzero(fin))
     n_nan = int(np.count_nonzero(np.isnan(x) & ok)) if n_fin < n_ok else 0
@@ -570,9 +568,13 @@ def _stats(
         "n_ok": n_ok,
         "n_fin": n_fin,
         "n_nan": n_nan,
-        "n_inf": n_ok - n_fin - n_nan,
+        "n_inf": n_ok - n_fin - n_nan - unset.n,
+        "n_missing": unset.n,
+        "n_missing_inside": unset.n_inside,
+        "n_ocean_inside": unset.n_ocean_inside,
         "n_neg": int(np.count_nonzero(xs < 0)),
-        "n_bad": int(np.count_nonzero(fin & ((x < low) | (x > high)))),
+        "n_bad": n_bad,
+        "rule_counts": counts,
         "n_nonzero": int(np.count_nonzero(xs)),
         "total": float(xs.sum()),
         "sumsq": float(xs @ xs),
@@ -588,14 +590,35 @@ def _stats(
     return p
 
 
-def _scan_block(src: _Source, v: _Var, job: tuple) -> list[dict]:
+def _bottom(src: _Source, kind: str) -> np.ndarray | None:
+    """Return the depth of the bottom (m) on a variable's own points; ``None``: unknown.
+
+    From the source's grid; at a u or v point the mean of its two rho neighbors.
+    """
+    h = src.bottom
+    if h is None:
+        return None
+    if kind == "u":
+        return 0.5 * (h[:, :-1] + h[:, 1:])
+    if kind == "v":
+        return 0.5 * (h[:-1] + h[1:])
+    return h
+
+
+def _scan_block(
+    src: _Source,
+    v: _Var,
+    job: tuple,
+    rules: list[tuple[str, Rule]],
+    missing: float | None = None,
+) -> list[dict]:
     """Read one block of ``v``; return one :func:`_stats` dict per time step in it."""
     step, levels = job
     x = _read(src, v, step, levels)
     ok = src.ocean(v.kind, x.shape[-2:])
     offset = levels.start if levels is not None else 0
-    bound = bounds(v.native)
-    return [_stats(x[t], ok, bound, offset) for t in range(x.shape[0])]
+    h = _bottom(src, v.kind) if any(r.where for _, r in rules) else None
+    return [_stats(x[t], ok, rules, h, offset, missing) for t in range(x.shape[0])]
 
 
 def _stamp(src: _Source, position: int) -> tuple[Any, int]:
@@ -616,8 +639,13 @@ def _scan_workers() -> int:
     return max(1, min(_workers(), _MAX_WORKERS))
 
 
-def _scan_variable(src: _Source, v: _Var) -> pd.DataFrame:
-    """Return the per-step statistics of ``v`` over the scanned steps, a row each."""
+def _scan_variable(src: _Source, v: _Var, limits: Limits) -> pd.DataFrame:
+    """Return the per-step statistics of ``v`` over the scanned steps, a row each.
+
+    Out-of-range counts are per rule of ``limits``' ``ranges:`` entry for ``v``.
+    """
+    limit = limits.range_for(v.native)[1]
+    rules, missing = limit.rules(), limit.missing_value
     plan = _plan(src, v, src.positions)
     jobs = [(step, lev) for step, levels in plan for lev in levels]
     _array(src, v)  # cut once, before the threads share it
@@ -631,9 +659,11 @@ def _scan_variable(src: _Source, v: _Var) -> pd.DataFrame:
     workers = min(cap, len(jobs), max(1, room // max(chunk, _BLOCK_BYTES)))
     if workers > 1:
         with ThreadPoolExecutor(workers, thread_name_prefix="inputs") as pool:
-            results = list(pool.map(lambda job: _scan_block(src, v, job), jobs))
+            results = list(
+                pool.map(lambda job: _scan_block(src, v, job, rules, missing), jobs)
+            )
     else:
-        results = [_scan_block(src, v, job) for job in jobs]
+        results = [_scan_block(src, v, job, rules, missing) for job in jobs]
     rows, at, k = [], iter(src.positions), 0
     for _step, levels in plan:
         blocks = results[k : k + len(levels)]
@@ -651,6 +681,7 @@ def _scan_variable(src: _Source, v: _Var) -> pd.DataFrame:
                 variable=v.native,
                 pct_neg=100.0 * int(p["n_neg"]) / n_ok,
                 pct_bad=100.0 * int(p["n_bad"]) / n_ok,
+                rule_counts=json.dumps(p["rule_counts"].tolist()),
                 **{
                     key: int(p[key])
                     for key in (
@@ -658,6 +689,9 @@ def _scan_variable(src: _Source, v: _Var) -> pd.DataFrame:
                         "n_fin",
                         "n_nan",
                         "n_inf",
+                        "n_missing",
+                        "n_missing_inside",
+                        "n_ocean_inside",
                         "n_neg",
                         "n_bad",
                         "n_nonzero",
@@ -790,8 +824,18 @@ def _file_stamp(src: _Source) -> list:
     return [stat.st_size, stat.st_mtime_ns]
 
 
-def _key(src: _Source, v: _Var, fingerprint: str) -> str:
-    """Return one variable's cache key: version, definition, steps, bound and sample."""
+def _bottom_hash(src: _Source, v: _Var, limits: Limits) -> str | None:
+    """Return a hash of the bottom depth if a rule of ``v`` counts by it, else ``None``."""
+    rules = limits.range_for(v.native)[1].rules()
+    if not any(r.where is not None for _, r in rules):
+        return None
+    if src.bottom is None:
+        return "unknown"
+    return hashlib.sha256(np.ascontiguousarray(src.bottom).tobytes()).hexdigest()[:16]
+
+
+def _key(src: _Source, v: _Var, fingerprint: str, limits: Limits) -> str:
+    """Return one variable's cache key: version, definition, steps, limit and sample."""
     steps = hashlib.sha256(json.dumps(src.positions).encode()).hexdigest()
     payload = json.dumps(
         {
@@ -800,7 +844,10 @@ def _key(src: _Source, v: _Var, fingerprint: str) -> str:
             "definition": fingerprint,
             "variable": v.native,
             "units": v.units,
-            "bound": bounds(v.native),  # the counts of out-of-bounds cells depend on it
+            # the counts of out-of-range cells depend on the rules they were made by,
+            # and a where: rule's on the bottom depth (a grid corrected in place)
+            "limit": limits.fingerprint("ranges", [v.native]),
+            "bottom": _bottom_hash(src, v, limits),
             "steps": steps,
             "mask": None if src.mask is None else int(src.mask.sum()),
             "file": _file_stamp(src),
@@ -818,6 +865,7 @@ def _to_dataset(frame: pd.DataFrame):
 def _from_dataset(ds) -> pd.DataFrame:
     frame = ds.to_dataframe().reset_index(drop=True)
     frame["variable"] = frame["variable"].astype(str)
+    frame["rule_counts"] = frame["rule_counts"].astype(str)
     frame["time"] = pd.to_datetime(frame["time"]).astype("datetime64[ns]")
     return frame[list(_COLUMNS)]
 
@@ -885,6 +933,7 @@ def input_health(
     time=None,
     max_steps: int | None = None,
     cache: bool = True,
+    limits: Limits | None = None,
 ) -> InputHealth:
     """Check the input files of a run: ranges, bounds, copies, constants, NaN.
 
@@ -909,11 +958,16 @@ def input_health(
     cache
         Keep each variable's table in the ``inputs`` cache and reuse it (default).
         ``False`` rescans everything and stores nothing; so does a disabled cache.
+    limits
+        The :class:`~ocean_metrics.limits.Limits` that judge each variable's range
+        (:func:`ocean_metrics.limits.load`; ``None``: the shipped defaults). The cache
+        key holds the rules a variable is counted against, so other limits rescan it.
     """
     from ocean_metrics import cache as _cache
     from ocean_metrics import catalog
     from ocean_metrics import sources as _sources
 
+    limits = resolve(limits)
     entries = normalize_sources(sources)
     test_mode = bool(_sources._TRUNCATE)
     if test_mode:
@@ -927,12 +981,12 @@ def input_health(
         fingerprint = catalog.fingerprint(src.name) if use_cache else ""
         per_var: dict[str, pd.DataFrame] = {}
         for name, v in src.variables.items():
-            key = _key(src, v, fingerprint) if use_cache else None
+            key = _key(src, v, fingerprint, limits) if use_cache else None
             hit = _cache.load(key, kind="inputs") if key else None
             if hit is not None:
                 per_var[name] = _from_dataset(hit)
                 continue
-            per_var[name] = _scan_variable(src, v)
+            per_var[name] = _scan_variable(src, v, limits)
             if key is not None:
                 _cache.save(key, _to_dataset(per_var[name]), kind="inputs")
         copies = _find_copies(src, per_var)
@@ -946,12 +1000,50 @@ def input_health(
                 "label": src.label,
                 "units": {n: v.units for n, v in src.variables.items()},
                 "no_mask": src.mask is None,
+                "no_depth": src.bottom is None,
                 "thinned": src.thinned,
                 "climatology": src.months is not None,
             }
         )
     steps = pd.concat(frames, ignore_index=True)
-    return InputHealth(steps, infos, test_mode=test_mode)
+    return InputHealth(steps, infos, test_mode=test_mode, limits=limits)
+
+
+# --------------------------------------------------------------------------------------
+# Judging a variable's range
+
+
+def _evaluate_range(g: pd.DataFrame, limit: Limit, *, no_depth: bool) -> dict[str, Any]:
+    """Return how ``limit``'s rules judge one variable's steps ``g``.
+
+    A rule's share at a step is ``100 * n_out / n_in`` of its ``rule_counts`` (0 when it
+    counts no cell); it applies when its worst share over the steps is more than its
+    ``share_pct``. ``level`` is the most severe level with an applying rule, else
+    ``pass``. ``rule`` (in words), ``share`` and ``step`` (a position in ``g``) are the
+    deciding rule's: of that level, the one with the highest share. ``negative`` says
+    it is ``{below: 0}`` alone. ``unevaluated`` is the reason a rule with a ``where``
+    could not be counted (the source has no bottom depth), else ``""``.
+    """
+    rules = limit.rules()
+    counts = np.array([json.loads(t) for t in g["rule_counts"]], dtype=float)
+    v = limit.evaluate(counts.reshape(len(g), len(rules), 2))
+    unevaluated = ""
+    if no_depth:
+        for level, rule in rules:
+            if rule.where is not None:
+                unevaluated = (
+                    f"the source has no bottom depth, so the {level} rule "
+                    f"({rule.text()}) could not be counted"
+                )
+                break
+    return {
+        "level": v.level,
+        "rule": v.rule.text() if v.rule is not None else "",
+        "share": v.share,
+        "step": v.step,
+        "negative": v.negative,
+        "unevaluated": unevaluated,
+    }
 
 
 # --------------------------------------------------------------------------------------
@@ -977,18 +1069,30 @@ class InputHealth:
         of squares, and the variable it is an exact copy of (``copy_of``).
     sources
         One dict per source, in the order given: ``name``, ``label``, ``units`` (per
-        variable), ``no_mask`` (no ``mask_rho``: every cell was counted), ``thinned``
-        and ``climatology``.
+        variable), ``no_mask`` (no ``mask_rho``: every cell was counted), ``no_depth``
+        (no depth of the bottom: a range rule with a ``where`` could not be counted),
+        ``thinned`` and ``climatology``.
     test_mode
         Whether the run is under ``--smoke``; every figure then says so.
+    limits
+        The :class:`~ocean_metrics.limits.Limits` that judge each variable's range:
+        its ``ranges:`` rules (info, report, stop) say when a variable is a problem,
+        and its ``checks:`` entries the level of every other finding (``None``: the
+        shipped defaults).
     """
 
     def __init__(
-        self, steps: pd.DataFrame, sources: list[dict], *, test_mode: bool = False
+        self,
+        steps: pd.DataFrame,
+        sources: list[dict],
+        *,
+        test_mode: bool = False,
+        limits: Limits | None = None,
     ) -> None:
         self.steps = steps
         self.sources = sources
         self.test_mode = test_mode
+        self.limits = resolve(limits)
         self._table: pd.DataFrame | None = None
         self._problems: list[dict] | None = None
         self._checks: list[CheckRecord] | None = None
@@ -1012,8 +1116,20 @@ class InputHealth:
         the run-wide ``min`` and ``max`` with ``_lon``, ``_lat``, ``_depth``, ``_level``
         and ``_time``, ``mean`` and ``std`` over every ocean cell and step,
         ``n_nonfinite`` (NaN plus Inf ocean cells at the worst step, at
-        ``nonfinite_time``), ``all_nan_steps``, ``zero_steps`` (steps all zero),
+        ``nonfinite_time``), ``all_nan_steps``, ``n_missing`` (ocean cells holding the
+        variable's ``missing_value`` at the worst step), ``not_computed_steps`` (steps
+        where every ocean cell does), ``pct_missing_inside`` (the worst share of ocean
+        cells off the edge ring that do, at ``missing_inside_time``), ``zero_steps``
+        (steps all zero),
         ``is_constant``, ``n_repeats``, ``copy_of`` and ``flags`` (those, as text).
+
+        ``bound`` is the variable's report rule(s) in :attr:`limits`. The range verdict
+        is ``range_level`` (``pass``, ``info``, ``report`` or ``stop``: the most severe
+        level with a rule that applies, see :func:`ocean_metrics.limits`), with the
+        deciding rule in words (``range_rule``), its worst ``range_share`` (percent of
+        the cells it counts, at ``range_time``), ``range_negative`` (that rule is
+        ``below: 0`` alone) and ``range_unevaluated`` (why a rule could not be counted,
+        else ``""``).
         """
         if self._table is None:
             self._table = self._build_table()
@@ -1036,7 +1152,9 @@ class InputHealth:
                 return t or (f"month {int(r['month'])}" if r["month"] else "")
 
             first, last = g.iloc[0], g.iloc[-1]
-            g, roundoff = self._without_roundoff(g, variable)
+            g, roundoff = self._without_roundoff(g, variable, self.limits)
+            entry, limit = self.limits.range_for(variable)
+            rng = _evaluate_range(g, limit, no_depth=bool(meta.get("no_depth")))
             neg, bad = g.loc[g["pct_neg"].idxmax()], g.loc[g["pct_bad"].idxmax()]
             n_fin = int(g["n_fin"].sum())
             mean = float(g["total"].sum()) / n_fin if n_fin else np.nan
@@ -1047,7 +1165,7 @@ class InputHealth:
                 "label": meta["label"],
                 "variable": variable,
                 "units": meta["units"].get(variable, ""),
-                "bound": _bound_text(variable),
+                "bound": _bound_text(limit),
                 "n_steps": len(g),
                 "first_time": label(first),
                 "last_time": label(last),
@@ -1055,6 +1173,12 @@ class InputHealth:
                 "worst_neg_time": label(neg),
                 "worst_pct_bad": float(bad["pct_bad"]),
                 "worst_bad_time": label(bad),
+                "range_level": rng["level"],
+                "range_rule": rng["rule"],
+                "range_share": rng["share"],
+                "range_time": label(g.iloc[rng["step"]]) if rng["rule"] else "",
+                "range_negative": rng["negative"],
+                "range_unevaluated": rng["unevaluated"],
                 "mean": mean,
                 "std": math.sqrt(max(spread, 0.0)) if n_fin else np.nan,
             }
@@ -1085,27 +1209,43 @@ class InputHealth:
                     )
             row["n_nonfinite"] = int(nonfinite.max())
             row["nonfinite_time"] = label(g.loc[nonfinite.idxmax()])
-            row["all_nan_steps"] = int(((g["n_ok"] > 0) & (g["n_fin"] == 0)).sum())
+            # no finite value and none left out as missing: NaN or Inf throughout
+            row["all_nan_steps"] = int(
+                (
+                    (g["n_ok"] > 0)
+                    & (g["n_fin"] == 0)
+                    & (g["n_missing"].fillna(0) == 0)
+                ).sum()
+            )
+            row["n_missing"] = int(g["n_missing"].fillna(0).max())
+            row["not_computed_steps"] = _not_computed_steps(g, "n_ok")
+            pct, at = _missing_inside(g)
+            row["pct_missing_inside"] = pct
+            row["missing_inside_time"] = label(at) if at is not None else ""
             lo, hi = g["min"].min(), g["max"].max()
             row["zero_steps"] = int(((g["n_fin"] > 0) & (g["n_nonzero"] == 0)).sum())
             row["is_constant"] = bool(lo == hi and lo != 0 and not np.isnan(lo))
             row["n_repeats"] = int(self._repeats(g).sum())
             row["copy_of"] = str(g["copy_of"].iloc[0])
             row["roundoff_steps"] = roundoff
-            row["flags"] = self._flags(g, row)
+            row["flags"] = self._flags(g, row, masked=not meta.get("no_mask"))
             rows.append(row)
         return pd.DataFrame(rows)
 
     @staticmethod
-    def _without_roundoff(g: pd.DataFrame, variable: str) -> tuple[pd.DataFrame, int]:
+    def _without_roundoff(
+        g: pd.DataFrame, variable: str, limits: Limits
+    ) -> tuple[pd.DataFrame, int]:
         """Return ``g`` with rounding-only steps' bad counts cleared, and how many.
 
-        A step is rounding-only when nothing is above the upper bound and its minimum
-        is below the lower bound by no more than :data:`_ROUNDOFF` of the variable's
-        largest magnitude over the scan. Its share bad (and, for a bound of 0, its share
-        negative) is then 0; the minimum itself is still reported.
+        A step is rounding-only when nothing is above the first report rule's upper
+        bound and its minimum is below the lower bound by no more than
+        :data:`_ROUNDOFF` of the variable's largest magnitude over the scan. Its share
+        bad (and, for a bound of 0, its share negative) is then 0; the minimum itself
+        is still reported. The same test clears a step's ``n_out`` for each rule of the
+        variable (its ``below`` and ``above``), so a rounding step does not apply a rule.
         """
-        low, high = bounds(variable)
+        low, high = bounds(variable, limits)
         extremes = g[["min", "max"]].to_numpy(dtype=float)
         if not np.isfinite(extremes).any():
             return g, 0
@@ -1116,12 +1256,31 @@ class InputHealth:
             & (g["min"] >= low - tol)
             & ~(g["max"] > high)
         )
-        if not noise.any():
+        rules = limits.range_for(variable)[1].rules()
+        counts, changed = None, False
+        if "rule_counts" in g.columns:
+            counts = np.array([json.loads(t) for t in g["rule_counts"]])
+            counts = counts.reshape(len(g), len(rules), 2)
+            for k, (_level, rule) in enumerate(rules):
+                if rule.below is None:
+                    continue
+                upper = math.inf if rule.above is None else rule.above
+                quiet = (
+                    (g["min"] < rule.below)
+                    & (g["min"] >= rule.below - tol)
+                    & ~(g["max"] > upper)
+                )
+                quiet = quiet.to_numpy()
+                changed |= bool((quiet & (counts[:, k, 0] > 0)).any())
+                counts[quiet, k, 0] = 0
+        if not noise.any() and not changed:
             return g, 0
         g = g.copy()
         g.loc[noise, "pct_bad"] = 0.0
         if low == 0:
             g.loc[noise, "pct_neg"] = 0.0
+        if changed:
+            g["rule_counts"] = [json.dumps(c.tolist()) for c in counts]
         return g, int(noise.sum())
 
     @staticmethod
@@ -1138,7 +1297,7 @@ class InputHealth:
         return same
 
     @staticmethod
-    def _flags(g: pd.DataFrame, row: dict) -> str:
+    def _flags(g: pd.DataFrame, row: dict, masked: bool = True) -> str:
         n = len(g)
         flags = []
         nan = row["all_nan_steps"]
@@ -1146,6 +1305,9 @@ class InputHealth:
             flags.append("all NaN" if nan == n else f"all NaN in {nan}/{n}")
         if not int(g["n_ok"].max()):
             flags.append("no ocean cells")
+        computed = _not_computed_flag(g, "n_ok", masked)
+        if computed:
+            flags.append(computed)
         zero = row["zero_steps"]
         if zero:
             flags.append("all zero" if zero == n else f"all zero in {zero}/{n}")
@@ -1170,8 +1332,12 @@ class InputHealth:
 
         Each has ``kind`` (``nonfinite``, ``all_nan``, ``negative``, ``out_of_bounds``,
         ``copy``, ``all_zero``, ``constant`` or ``repeat``), ``source``, ``variable``, a
-        plain-words ``message`` and the numbers behind it. A variable negative or out of
-        bounds in under 0.1% of its ocean cells at every step is in :meth:`table` only.
+        plain-words ``message`` and the numbers behind it. ``negative`` and
+        ``out_of_bounds`` come from the variable's range limit: one for a variable with a
+        rule that applies (it has a ``level``, the rule in its ``message``), ``negative``
+        when the deciding rule is ``below: 0`` alone. A variable within its limits, or
+        outside them in no more cells than a rule's ``share_pct`` allows, is in
+        :meth:`table` only.
         """
         if self._problems is None:
             found = []
@@ -1216,18 +1382,17 @@ class InputHealth:
                 time=r.nonfinite_time,
                 magnitude=float(r.n_nonfinite),
             )
-        low = bounds(r.variable)[0]
-        if r.worst_pct_bad > _PROBLEM_PCT:
-            negative = low == 0 and r.worst_pct_neg >= r.worst_pct_bad
-            what = "negative" if negative else "outside its bounds"
+        if r.range_level != "pass":
             add(
-                "negative" if negative else "out_of_bounds",
-                f"{where} is {what} ({r.bound}) in {format_value(r.worst_pct_bad)}% of"
-                f" ocean cells at worst ({r.worst_bad_time}), range"
-                f" {format_value(r.min)} to {format_value(r.max)}.",
-                worst_pct=float(r.worst_pct_bad),
-                time=r.worst_bad_time,
-                magnitude=float(r.worst_pct_bad),
+                "negative" if r.range_negative else "out_of_bounds",
+                f"{where} breaks its {r.range_level} limit ({r.range_rule}): "
+                f"{format_value(r.range_share)}% of the cells it counts are outside "
+                f"at worst ({r.range_time}), range {format_value(r.min)} to "
+                f"{format_value(r.max)}.",
+                worst_pct=float(r.range_share),
+                time=r.range_time,
+                level=r.range_level,
+                magnitude=float(r.range_share),
             )
         if r.copy_of:
             add(
@@ -1271,17 +1436,77 @@ class InputHealth:
     def checks(self) -> list[CheckRecord]:
         r"""Return what the scan judged, as :class:`~ocean_metrics.checks.CheckRecord`\ s.
 
-        One record per :meth:`problems` entry, at its check's level
-        (:data:`~ocean_metrics.checks.BUILTIN_LEVELS`), and a ``pass`` record for each
-        check, source and variable that found nothing: ``inputs.nonfinite``,
-        ``inputs.range``, ``inputs.copy``, ``inputs.all_zero``, ``inputs.constant`` and
-        ``inputs.repeat``. A variable with no finite value is ``unevaluated`` for all
-        but the first. ``when`` is the span scanned (``month 1/month 12`` for a
-        climatology); the worst step is in ``where``.
+        One record per :meth:`problems` entry, and a ``pass`` record for each check,
+        source and variable that found nothing: ``inputs.nonfinite``, ``inputs.range``,
+        ``inputs.copy``, ``inputs.all_zero``, ``inputs.constant`` and ``inputs.repeat``.
+        Each record's ``value`` is a count (NaN or Inf cells, steps), 1 or 0 for a yes
+        or no, or for ``inputs.range`` a share of cells in percent; the level is
+        :attr:`limits`' ``checks:`` entry for that id judging it, except
+        ``inputs.range``, whose level is the variable's ``ranges:`` rules' (the value is
+        the deciding rule's worst share, or for a pass the worst share outside the
+        report rules). A variable with no finite value is ``unevaluated`` for all but
+        the first, and so is its range when a rule with a ``where`` could not be counted
+        for want of a bottom depth. ``when`` is the span scanned (``month 1/month 12``
+        for a climatology); the worst step is in ``where``.
         """
         if self._checks is None:
             self._checks = self._make_checks()
         return list(self._checks)
+
+    def _range_record(self, r, hits: list[dict], when, name: str) -> list[CheckRecord]:
+        """Return the ``inputs.range`` record(s) of one table row ``r``."""
+        entry, limit = self.limits.range_for(r.variable)
+        common = {
+            "id": "inputs.range",
+            "source": r.source,
+            "quantity": r.variable,
+            "when": when,
+            "limit": self.limits.describe("ranges", entry),
+        }
+        if r.all_nan_steps == r.n_steps:
+            return [
+                CheckRecord(
+                    **common,
+                    level=UNEVALUATED,
+                    message=f"{name} has no finite value, so it was not checked.",
+                )
+            ]
+        level = r.range_level
+        if r.range_unevaluated and level != "stop":
+            return [
+                CheckRecord(
+                    **common,
+                    level=UNEVALUATED,
+                    message=f"{name} was not fully checked: {r.range_unevaluated}.",
+                )
+            ]
+        if not hits:
+            worst = f"{format_value(r.worst_pct_bad)}%"
+            bound = r.bound.replace("\n", "; ")  # one line in a message
+            message = (
+                f"{name} is within its bounds ({bound}) in every ocean cell."
+                if not r.worst_pct_bad
+                else f"{name} is outside its bounds ({bound}) in {worst} of ocean "
+                f"cells at worst, not enough to break a limit ({limit.text()})."
+            )
+            return [
+                CheckRecord(
+                    **common,
+                    value=float(r.worst_pct_bad),
+                    level=level,
+                    message=message,
+                )
+            ]
+        return [
+            CheckRecord(
+                **common,
+                value=float(r.range_share),
+                where={"time": p["time"]},
+                level=level,
+                message=p["message"],
+            )
+            for p in hits
+        ]
 
     def _make_checks(self) -> list[CheckRecord]:
         found: dict[tuple[str, str, str], list[dict]] = {}
@@ -1289,6 +1514,7 @@ class InputHealth:
             key = (_CHECK_OF_KIND[p["kind"]], p["source"], p["variable"])
             found.setdefault(key, []).append(p)
         out: list[CheckRecord] = []
+        bare = {s["name"] for s in self.sources if s["no_mask"]}
         for r in self.table().itertuples(index=False):
             v, src = r.variable, r.source
             when = (
@@ -1298,57 +1524,86 @@ class InputHealth:
             ) or None
             name = f"{v} of {src}"
             passes = {
-                "inputs.nonfinite": (0.0, f"{name} has no NaN or Inf ocean cells."),
-                "inputs.range": (
-                    r.worst_pct_bad,
-                    f"{name} is within its bounds ({r.bound}) in every ocean cell."
-                    if not r.worst_pct_bad
-                    else f"{name} is outside its bounds ({r.bound}) in "
-                    f"{format_value(r.worst_pct_bad)}% of ocean cells at worst, under "
-                    f"the {format_value(_PROBLEM_PCT)}% reported.",
-                ),
-                "inputs.copy": (0.0, f"{name} is not identical to another variable."),
-                "inputs.all_zero": (0.0, f"{name} is nonzero in every step."),
-                "inputs.constant": (0.0, f"{name} varies."),
-                "inputs.repeat": (
-                    0.0,
-                    f"{name} is never identical to the previous step.",
-                ),
+                "inputs.nonfinite": f"{name} has no NaN or Inf ocean cells.",
+                "inputs.range": "",
+                "inputs.copy": f"{name} is not identical to another variable.",
+                "inputs.all_zero": f"{name} is nonzero in every step.",
+                "inputs.constant": f"{name} varies.",
+                "inputs.repeat": f"{name} is never identical to the previous step.",
             }
             no_value = r.all_nan_steps == r.n_steps
-            for check, (value, message) in passes.items():
+            never = not no_value and r.not_computed_steps == r.n_steps
+            for check, message in passes.items():
                 hits = found.pop((check, src, v), [])
+                if never and check != "inputs.nonfinite":
+                    continue  # nothing computed to judge: inputs.never_computed says so
+                if check == "inputs.range":
+                    out.extend(self._range_record(r, hits, when, name))
+                    continue
                 for p in hits:
                     out.append(
-                        builtin(
-                            check,
-                            found=True,
-                            source=src,
-                            quantity=v,
-                            value=_problem_value(p),
-                            where={"time": p.get("time")},
-                            when=when,
-                            message=p["message"],
+                        judge(
+                            CheckRecord(
+                                id=check,
+                                source=src,
+                                quantity=v,
+                                value=_problem_value(p),
+                                where={"time": p.get("time")},
+                                when=when,
+                                message=p["message"],
+                            ),
+                            self.limits,
                         )
                     )
                 if hits:
                     continue
-                record = builtin(
-                    check,
-                    found=False,
-                    source=src,
-                    quantity=v,
-                    value=None if no_value else value,
-                    when=when,
-                    message=(
-                        f"{name} has no finite value, so it was not checked."
-                        if no_value
-                        else message
-                    ),
+                out.append(
+                    judge(
+                        CheckRecord(
+                            id=check,
+                            source=src,
+                            quantity=v,
+                            value=None if no_value else 0.0,
+                            when=when,
+                            level=UNEVALUATED if no_value else None,
+                            message=(
+                                f"{name} has no finite value, so it was not checked."
+                                if no_value
+                                else message
+                            ),
+                        ),
+                        self.limits,
+                    )
                 )
-                if no_value:
-                    record = record.model_copy(update={"level": UNEVALUATED})
-                out.append(record)
+            missing = self.limits.range_for(v)[1].missing_value
+            if missing is not None:
+                check, message, value = _not_computed_finding(
+                    "inputs", name, r, missing, "step", r.missing_inside_time
+                )
+                level = None
+                if check == "inputs.not_computed" and src in bare:
+                    # every cell was counted: land, where MARBL writes the value too,
+                    # cannot be told from cells it left out
+                    value, level = None, UNEVALUATED
+                    message = (
+                        f"{name} has no land mask, so land cannot be told from cells "
+                        f"that hold {format_value(missing)} because they were not "
+                        "computed; not judged."
+                    )
+                out.append(
+                    judge(
+                        CheckRecord(
+                            id=check,
+                            source=src,
+                            quantity=v,
+                            value=value,
+                            when=when,
+                            level=level,
+                            message=message,
+                        ),
+                        self.limits,
+                    )
+                )
         return out
 
     # ---- figures -----------------------------------------------------------------
@@ -1508,12 +1763,16 @@ class InputHealth:
         return figures
 
 
-def _problem_value(p: dict) -> float | None:
-    """Return the number a problem's check record judges: a count, a share or steps."""
-    for key in ("count", "worst_pct", "steps"):
+def _problem_value(p: dict) -> float:
+    """Return the number a problem's check record judges: a count, steps, or 1 for a yes.
+
+    Cells for ``nonfinite``/``all_nan``, steps for ``all_zero`` and ``repeat``, and 1
+    for ``copy`` and ``constant``, which are one finding each.
+    """
+    for key in ("count", "steps"):
         if key in p:
-            return p[key]
-    return None
+            return float(p[key])
+    return 1.0
 
 
 def _extreme(r, which: str) -> str:

@@ -109,6 +109,7 @@ the environment variables:
 |---|---|
 | `catalog_search_paths:` | `OCEAN_METRICS_CATALOGS` / `om.catalog.add_search_path` (relative paths are relative to the suite file) |
 | `cache_dir:` | `OCEAN_METRICS_DIR` / `om.cache.enable` (relative to the suite file) |
+| `limits:` | `limits=` of `om.health`, `om.input_health`, `om.rivers` (relative to the suite file; see {doc}`guide/checks`) |
 | `output_dir:` | `OCEAN_METRICS_OUTPUT` / `om.outputs.set_base` |
 
 See {doc}`guide/suites`.

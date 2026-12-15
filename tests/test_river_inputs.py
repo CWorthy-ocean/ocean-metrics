@@ -27,8 +27,8 @@ import xarray as xr
 from matplotlib.figure import Figure
 from xarray.backends.file_manager import FILE_CACHE
 
-from ocean_metrics import build, river_inputs, sources
-from ocean_metrics.river_inputs import RIVER_DRAWS, RiverInputs, rivers
+from ocean_metrics import build, limits, river_inputs, sources
+from ocean_metrics.river_inputs import RIVER_BOUNDS, RIVER_DRAWS, RiverInputs, rivers
 
 NR, NT = 2000, 20
 NY = NX = 50
@@ -266,6 +266,101 @@ def test_check_records_judge_each_problem_and_pass_the_rest(inputs):
     hits = [r for r in records if r.level != "pass"]
     assert len(hits) == len(inputs.problems())
     assert {r.source for r in records} == {inputs.source}
+
+
+def _site(tmp_path, **tracers) -> str:
+    """Write a site limits file with these ``rivers:`` entries; return its path."""
+    import yaml
+
+    entries = {k: {**v, "basis": "a test site"} for k, v in tracers.items()}
+    path = tmp_path / "site.yaml"
+    path.write_text(yaml.safe_dump({"rivers": entries}))
+    return str(path)
+
+
+def test_a_stop_rule_stops_on_the_tracers_extreme(river_source, tmp_path):
+    default = {(r.id, r.quantity): r for r in rivers(river_source).checks()}[
+        "rivers.range", "DOC"
+    ]
+    assert default.level == "report" and default.value == 1
+    site = limits.load(
+        _site(
+            tmp_path,
+            DOC={"report": {"below": 0, "above": 2000}, "stop": {"above": 3000}},
+        )
+    )
+    checked = rivers(river_source, limits=site)
+    (doc,) = [
+        r for r in checked.checks() if (r.id, r.quantity) == ("rivers.range", "DOC")
+    ]
+    assert (
+        doc.level == "stop" and doc.value == 1
+    )  # still one value over the report rule
+    assert doc.limit["stop"] == [{"above": 3000.0}] and doc.limit["name"] == "DOC"
+    problem = [p for p in checked.problems() if p["variable"] == "DOC"]
+    assert [p["level"] for p in problem] == ["stop"]
+    # another tracer keeps its own level
+    (no3,) = [
+        r for r in checked.checks() if (r.id, r.quantity) == ("rivers.range", "NO3")
+    ]
+    assert no3.level == "report"
+
+
+def test_a_stop_rule_the_report_rule_does_not_reach_still_gives_a_record(
+    river_source, tmp_path
+):
+    # nothing is outside the report rule (above 30000), but the extreme breaks the stop
+    site = limits.load(
+        _site(
+            tmp_path,
+            DOC={"report": {"below": 0, "above": 30000}, "stop": {"above": 3000}},
+        )
+    )
+    checked = rivers(river_source, limits=site)
+    assert not [p for p in checked.problems() if p["variable"] == "DOC"]
+    (doc,) = [
+        r for r in checked.checks() if (r.id, r.quantity) == ("rivers.range", "DOC")
+    ]
+    assert doc.level == "stop" and doc.value == 0
+
+
+def test_a_site_profile_moves_the_counts_but_not_the_shipped_table(
+    river_source, tmp_path
+):
+    site = limits.load(_site(tmp_path, salt={"report": {"below": 0, "above": 10}}))
+    kinds = {
+        (p["kind"], p["variable"]) for p in rivers(river_source, limits=site).problems()
+    }
+    assert ("above_bound", "salt") not in kinds and ("above_bound", "DOC") in kinds
+    assert RIVER_BOUNDS["salt"] == (0.0, 1.0)  # the shipped defaults, not the site's
+
+
+def test_river_bounds_are_the_old_table_read_from_the_shipped_limits():
+    # the module constant it replaced, verbatim: the shipped defaults reproduce it
+    inf = float("inf")
+    old = {
+        "temp": (-2.5, 40.0),
+        "salt": (0.0, 1.0),
+        "NO3": (0.0, 500.0),
+        "NH4": (0.0, 500.0),
+        "PO4": (0.0, 50.0),
+        "SiO3": (0.0, 1000.0),
+        "Fe": (0.0, 100.0),
+        "Lig": (0.0, 100.0),
+        "O2": (0.0, 600.0),
+        "ALK": (0.0, 6000.0),
+        "ALK_ALT_CO2": (0.0, 6000.0),
+        "DIC": (0.0, 6000.0),
+        "DIC_ALT_CO2": (0.0, 6000.0),
+        "DOC": (0.0, 2000.0),
+        "DOCr": (0.0, 2000.0),
+        "DON": (0.0, 200.0),
+        "DONr": (0.0, 200.0),
+        "DOP": (0.0, 20.0),
+        "DOPr": (0.0, 20.0),
+    }
+    assert RIVER_BOUNDS == old
+    assert limits.load().rivers["*"].report_bounds() == (0.0, inf)
 
 
 def test_planted_values_are_problems(inputs):

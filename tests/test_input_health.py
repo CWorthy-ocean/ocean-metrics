@@ -16,7 +16,7 @@ import pytest
 import xarray as xr
 
 import ocean_metrics as om
-from ocean_metrics import build, cache, catalog, input_integrity, roms, sources
+from ocean_metrics import build, cache, catalog, input_integrity, limits, roms, sources
 from ocean_metrics.config import INPUT_DRAWS
 from ocean_metrics.input_integrity import InputHealth, bounds, input_health
 from tests.test_run_health import SUBCHUNK, write_run
@@ -182,6 +182,21 @@ def _row(result: InputHealth, variable: str, source: str | None = None):
         rows = rows[rows["source"] == source]
     assert len(rows) == 1, list(table["variable"])
     return rows.iloc[0]
+
+
+def _site(inputs, **entries) -> str:
+    """Write a site limits file with these ``ranges:`` entries; return its path."""
+    import hashlib
+    import json
+
+    import yaml
+
+    ranges = {k: {**v, "basis": "a test site"} for k, v in entries.items()}
+    text = yaml.safe_dump({"ranges": ranges})
+    path = inputs["root"] / f"site-{hashlib.sha256(text.encode()).hexdigest()[:8]}.yaml"
+    path.write_text(text)
+    assert json.loads(json.dumps(ranges))  # plain data
+    return str(path)
 
 
 def _problems(result: InputHealth, kind: str) -> list[dict]:
@@ -575,14 +590,14 @@ def test_each_variable_is_cached_and_a_rewritten_file_misses(inputs, monkeypatch
     assert len(cache.entries("inputs")) == 14 and len(called) == 7
     called.clear()
 
-    # a bound changed in the code changes what the counts mean: another key
+    # a rule changed in a site profile changes what the counts mean: another key
     src = input_integrity._open_source({"name": "surf"}, None, None)
     v = src.variables["Tair"]
-    before = input_integrity._key(src, v, "")
-    with monkeypatch.context() as patch:
-        patch.setitem(input_integrity._FORCING_RANGES, "Tair", (-10.0, 10.0))
-        assert input_integrity._key(src, v, "") != before
-    assert input_integrity._key(src, v, "") == before
+    base = limits.load()
+    before = input_integrity._key(src, v, "", base)
+    site = limits.load(_site(inputs, Tair={"report": {"below": -10, "above": 10}}))
+    assert input_integrity._key(src, v, "", site) != before
+    assert input_integrity._key(src, v, "", base) == before
 
     # a file rewritten in place (same name, other values) is another file: its size and
     # modification time are in every variable's key, and the sample sees the new values
@@ -600,6 +615,113 @@ def test_each_variable_is_cached_and_a_rewritten_file_misses(inputs, monkeypatch
         assert len(called) == 7
     finally:
         path.write_bytes(saved)
+
+
+# ------------------------------------------------------------------------- limits
+
+
+def test_a_site_profile_changes_the_counts_the_level_and_the_cache_key(
+    inputs, monkeypatch
+):
+    first = input_health("surf")
+    default = _row(first, "Tair")
+    assert default["range_level"] == "report"
+    # a site profile that narrows Tair's report rule and stops on the planted 75 degC
+    site = limits.load(
+        _site(
+            inputs,
+            Tair={
+                "report": {"below": -60, "above": 10.4},
+                "stop": {"above": 70},
+            },
+        )
+    )
+    called = []
+    real = input_integrity._scan_variable
+    monkeypatch.setattr(
+        input_integrity,
+        "_scan_variable",
+        lambda src, v, lim: called.append(v.native) or real(src, v, lim),
+    )
+    narrowed = input_health("surf", limits=site)
+    assert called == ["Tair"]  # only Tair's rules changed: the other six hit the cache
+    row = _row(narrowed, "Tair")
+    assert row["worst_pct_bad"] > default["worst_pct_bad"]
+    assert row["bound"] == "−60 to 10.4\nstop > 70"  # a cell outside either counts
+    assert row["range_level"] == "stop"
+    record = {r.quantity: r for r in narrowed.checks() if r.id == "inputs.range"}
+    assert record["Tair"].level == "stop"
+    assert record["Tair"].limit["from"].endswith(".yaml")
+    assert record["Tair"].limit["stop"] == [{"above": 70.0}]
+    assert {r.quantity: r.level for r in first.checks() if r.id == "inputs.range"}[
+        "Tair"
+    ] == "report"
+    assert bounds("Tair", site) == (-60.0, 10.4) and bounds("Tair") == (-60.0, 60.0)
+
+
+def test_a_rule_applies_only_when_its_share_of_cells_passes_share_pct(inputs):
+    ocean = NY * NX - len(LAND)
+    pct = 100.0 / ocean  # the planted 75 degC is one cell
+    just_under = _site(
+        inputs, Tair={"report": {"below": -60, "above": 60, "share_pct": pct + 0.01}}
+    )
+    below = _row(input_health("surf", limits=limits.load(just_under)), "Tair")
+    assert below["range_level"] == "pass" and below["worst_pct_bad"] == pytest.approx(
+        pct
+    )
+    at = _site(
+        inputs, Tair={"report": {"below": -60, "above": 60, "share_pct": pct - 0.01}}
+    )
+    assert (
+        _row(input_health("surf", limits=limits.load(at)), "Tair")["range_level"]
+        == "report"
+    )
+
+
+def test_a_where_rule_counts_only_the_cells_it_keeps_and_needs_a_bottom_depth(
+    inputs, monkeypatch
+):
+    deep = {"report": {"below": -60, "above": 60}}
+    stop_deep = _site(
+        inputs,
+        Tair={**deep, "stop": {"above": 70, "where": {"bottom_deeper_than": 100}}},
+    )
+    stop_shallow = _site(
+        inputs,
+        Tair={**deep, "stop": {"above": 70, "where": {"bottom_shallower_than": 100}}},
+    )
+    # the grid is 500 m deep everywhere: the hot cell is in the deep rule, not the shallow
+    assert (
+        _row(input_health("surf", limits=limits.load(stop_deep)), "Tair")["range_level"]
+        == "stop"
+    )
+    assert (
+        _row(input_health("surf", limits=limits.load(stop_shallow)), "Tair")[
+            "range_level"
+        ]
+        == "report"
+    )
+    # a source with no bottom depth cannot count the rule: never a pass
+    real = input_integrity._open_source
+
+    def without_depth(*args):
+        src = real(*args)
+        src.bottom = src.depth = None  # a grid with no h: no bottom depth
+        return src
+
+    monkeypatch.setattr(input_integrity, "_open_source", without_depth)
+    result = input_health("surf", limits=limits.load(stop_deep), cache=False)
+    assert result.sources[0]["no_depth"]
+    (record,) = [
+        r for r in result.checks() if r.id == "inputs.range" and r.quantity == "Tair"
+    ]
+    assert record.level == "unevaluated"
+    assert "no bottom depth" in record.message
+    # other variables are judged as ever
+    others = [
+        r for r in result.checks() if r.id == "inputs.range" and r.quantity == "swrad"
+    ]
+    assert [r.level for r in others] == ["pass"]
 
 
 def test_a_source_path_that_is_not_a_file_leaves_the_key(inputs, monkeypatch, tmp_path):
@@ -733,14 +855,14 @@ def test_rounding_just_below_a_bound_is_not_counted():
             "pct_neg": [87.0, 0.0, 3.0],
         }
     )
-    out, k = InputHealth._without_roundoff(g, "swrad")
+    out, k = InputHealth._without_roundoff(g, "swrad", limits.load())
     assert k == 1
     assert out["pct_bad"].tolist() == [0.0, 0.0, 3.0]  # -50 W/m2 is a real fault
     assert out["pct_neg"].tolist() == [0.0, 0.0, 3.0]
     assert g["pct_bad"].iloc[0] == 87.0  # the steps passed in are left alone
     # a step that is also above the upper bound keeps its count: it is not only rounding
     too_high = g.assign(max=[2000.0, 900.0, 1000.0])
-    assert InputHealth._without_roundoff(too_high, "swrad")[1] == 0
+    assert InputHealth._without_roundoff(too_high, "swrad", limits.load())[1] == 0
 
 
 def test_a_rounding_step_is_flagged_and_a_planted_negative_still_counts(inputs):
@@ -748,3 +870,63 @@ def test_a_rounding_step_is_flagged_and_a_planted_negative_still_counts(inputs):
     # the fixture's rain cell at -1e-3 is ten times the field's largest value: a fault
     assert table.loc["rain", "worst_pct_bad"] > 0
     assert "rounding" not in table.loc["rain", "flags"]
+
+
+def test_a_rounding_step_does_not_count_against_any_rule():
+    site = limits.load()
+    rules = site.range_for("swrad")[1].rules()
+    assert len(rules) == 1  # report: below 0, above 1500
+    g = pd.DataFrame(
+        {
+            "min": [-4e-5, -50.0],
+            "max": [1180.0, 1000.0],
+            "pct_bad": [87.0, 3.0],
+            "pct_neg": [87.0, 3.0],
+            "rule_counts": ["[[87, 100]]", "[[3, 100]]"],
+        }
+    )
+    out, _ = InputHealth._without_roundoff(g, "swrad", site)
+    assert out["rule_counts"].tolist() == ["[[0, 100]]", "[[3, 100]]"]
+    assert g["rule_counts"].tolist() == ["[[87, 100]]", "[[3, 100]]"]
+
+
+def test_ph_zero_where_marbl_did_not_compute_is_left_out_of_an_input(inputs):
+    """A restart used as initial conditions holds MARBL's pH 0 where it did not run."""
+    root = inputs["root"]
+    ph = np.full((NT, NY, NX), 8.0)
+    ph[:, 0, :] = ph[:, -1, :] = ph[:, :, 0] = ph[:, :, -1] = 0.0
+    for cell in LAND:
+        ph[(slice(None), *cell)] = 0.0  # MARBL writes 0 on land too
+    dims = ("time", "eta_rho", "xi_rho")
+    xr.Dataset(
+        {"MARBL_PH_SURF": (dims, ph), "MARBL_ABIO_PH_SURF": (dims, 0.0 * ph)},
+        coords={"time": _days(NT)},
+    ).to_netcdf(root / "ph.nc")
+    cat = build.new_catalog(title="ph")
+    build.add_forcing_source(cat, "phsurf", root / "ph.nc", root / "grid.nc")
+    build.add_forcing_source(cat, "phbare", root / "ph.nc", root / "bare_grid.nc")
+    build.save(cat, root / "cats" / "ph.yaml")
+    result = input_health("phsurf")
+
+    ring = 2 * NX + 2 * (NY - 2) - 1  # the edge ring's ocean cells: one is land
+    row = _row(result, "MARBL_PH_SURF")
+    assert (row["n_missing"], row["n_nonfinite"], row["all_nan_steps"]) == (ring, 0, 0)
+    assert row["min"] == 8.0
+    records = {(r.id, r.quantity): r for r in result.checks()}
+    for check in ("inputs.range", "inputs.nonfinite", "inputs.not_computed"):
+        assert records[(check, "MARBL_PH_SURF")].level == "pass", check
+    abio = {r.id: r for r in result.checks() if r.quantity == "MARBL_ABIO_PH_SURF"}
+    assert sorted(abio) == ["inputs.never_computed", "inputs.nonfinite"]
+    never = abio["inputs.never_computed"]
+    assert (never.level, never.value) == ("info", NT)
+    assert _row(result, "MARBL_ABIO_PH_SURF")["flags"] == "not computed"
+
+    # with no land mask, the land cell inside the ring holds 0 too: not judged
+    bare = input_health("phbare")
+    (record,) = [
+        r
+        for r in bare.checks()
+        if r.id == "inputs.not_computed" and r.quantity == "MARBL_PH_SURF"
+    ]
+    assert (record.level, record.value) == ("unevaluated", None)
+    assert "not computed" not in _row(bare, "MARBL_PH_SURF")["flags"]  # that is land

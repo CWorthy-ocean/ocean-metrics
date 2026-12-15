@@ -551,3 +551,137 @@ def test_a_long_list_of_records_continues_on_more_pages():
     for _, fig in figs:
         assert fig.get_size_inches()[1] <= 11.0
     plt.close("all")
+
+
+# -- limits ----------------------------------------------------------------------------
+
+#: A hook that measures a number and leaves its level to the limits file.
+MEASURE_HOOK = """
+    from ocean_metrics.checks import CheckRecord
+
+    def cfl(value=3, level=None):
+        return [
+            CheckRecord(
+                id="project.cfl_hotspots",
+                source="log",
+                quantity="cells",
+                value=value,
+                level=level,
+                message=f"{value} hotspot cell(s)",
+            )
+        ]
+"""
+
+
+def _limits_file(tmp_path, text, name="site-limits.yaml"):
+    path = tmp_path / name
+    path.write_text(textwrap.dedent(text))
+    return path
+
+
+def test_a_site_limits_entry_judges_a_hooks_record(tmp_path, hook):
+    module = hook(MEASURE_HOOK)
+    _limits_file(
+        tmp_path,
+        """
+        checks:
+          project.cfl_hotspots:
+            report: {above: 0}
+            stop: {above: 5}
+            basis: "D35: a hotspot near an open boundary"
+        """,
+    )
+    page = {"title": "CFL", "check": {"call": f"{module}:cfl", "args": {"value": 3}}}
+    # the path is relative to the suite file, not the working directory
+    result = _run(tmp_path, [page], limits="site-limits.yaml")
+    (record,) = result.checks
+    assert record.level == "report"
+    assert record.limit["basis"].startswith("D35")
+    assert record.limit["from"] == str((tmp_path / "site-limits.yaml").resolve())
+    page["check"]["args"] = {"value": 7}
+    assert _run(tmp_path, [page], limits="site-limits.yaml").verdict == "stop"
+
+
+def test_the_limits_file_wins_over_the_level_a_hook_gave(tmp_path, hook):
+    # the way back after a stop: change the limits file, run again, the verdict moves
+    module = hook(MEASURE_HOOK)
+    page = {
+        "title": "CFL",
+        "check": {"call": f"{module}:cfl", "args": {"value": 3, "level": "stop"}},
+    }
+    assert _run(tmp_path, [page]).verdict == "stop"  # no limit: the hook's own level
+    _limits_file(
+        tmp_path,
+        """
+        checks:
+          project.cfl_hotspots: {report: {above: 10}, basis: ruled acceptable}
+        """,
+    )
+    assert _run(tmp_path, [page], limits="site-limits.yaml").verdict == "pass"
+
+
+def test_the_report_keeps_the_limits_that_judged_it(tmp_path, hook):
+    import hashlib
+
+    from ocean_metrics import limits as L
+
+    module = hook(MEASURE_HOOK)
+    site = _limits_file(
+        tmp_path,
+        """
+        checks:
+          project.cfl_hotspots: {report: {above: 0}, basis: D35}
+        """,
+    )
+    page = {"title": "CFL", "check": {"call": f"{module}:cfl"}}
+    result = _run(tmp_path, [page], limits=str(site))
+    expected = {
+        "file": str(site.resolve()),
+        "sha256": hashlib.sha256(site.read_bytes()).hexdigest(),
+        "default_sha256": hashlib.sha256(L.DEFAULT_FILE.read_bytes()).hexdigest(),
+    }
+    assert json.loads(result.manifest.read_text())["limits"] == expected
+    assert json.loads(result.checks_file.read_text())["limits"] == expected
+    kept = result.report_dir / "limits.yaml"
+    again = L.Limits.model_validate(yaml.safe_load(kept.read_text()))
+    assert again.checks["project.cfl_hotspots"].report[0].above == 0
+    assert again.ranges == L.load().ranges  # the defaults it did not replace
+    # a run with the defaults alone says so
+    plain = _run(tmp_path, [page])
+    assert json.loads(plain.manifest.read_text())["limits"]["file"] is None
+
+
+def test_a_bad_limits_file_stops_the_run_before_it_draws(tmp_path, hook):
+    module = hook(MEASURE_HOOK)
+    _limits_file(tmp_path, "checks: {x: {report: {}, basis: b}}\n")
+    page = {"title": "CFL", "check": {"call": f"{module}:cfl"}}
+    with pytest.raises(ValueError, match="site-limits.yaml"):
+        _run(tmp_path, [page], limits="site-limits.yaml")
+    assert not (tmp_path / "out").exists()
+    assert module not in sys.modules  # the hook was never even imported
+
+
+def test_a_blank_limits_key_is_a_schema_error():
+    with pytest.raises(ValueError, match="limits"):
+        _suite({"check": {"call": "a:b"}}, limits=" ")
+
+
+def test_a_site_entry_that_judged_nothing_is_named_in_the_log(tmp_path, hook):
+    module = hook(MEASURE_HOOK)
+    _limits_file(
+        tmp_path,
+        """
+        checks:
+          project.cfl_hotspots: {report: {above: 0}, basis: used}
+          project.cfl_hotspot: {report: {above: 0}, basis: misspelled}
+        ranges:
+          tmep: {stop: {below: -2.0}, basis: misspelled}
+        """,
+    )
+    page = {"title": "CFL", "check": {"call": f"{module}:cfl"}}
+    result = _run(tmp_path, [page], limits="site-limits.yaml")
+    (message,) = [
+        line for line in result.log.read_text().splitlines() if "judged nothing" in line
+    ]
+    assert "checks: project.cfl_hotspot" in message and "ranges: tmep" in message
+    assert "project.cfl_hotspots," not in message

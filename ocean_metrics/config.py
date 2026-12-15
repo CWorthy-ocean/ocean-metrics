@@ -195,6 +195,10 @@ class RefreshSourceConfig(BaseModel):
     order, and where two give the same time step the later one wins -- the later glob of
     the list, within one glob the later path in sorted order
     (:func:`ocean_metrics.suites.run._refresh_sources`).
+
+    ``reference_date`` is the epoch of the files' time axis (``"2000-01-01"``), for
+    output whose ``ocean_time`` names none: it is written into the catalog entry, over
+    what the files would otherwise be read as.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -207,6 +211,7 @@ class RefreshSourceConfig(BaseModel):
     min_age: float | None = None
     subchunk: dict[str, int] | None = None
     label: str | None = None  # how figures name this source (entry metadata ``label``)
+    reference_date: str | None = None  # the time axis' epoch, when the files name none
 
     @field_validator("files")
     @classmethod
@@ -633,6 +638,11 @@ class SuiteConfig(BaseModel):
     keeps reading from and adding to one particular directory across repeated runs. See
     "Caching" in ``docs/guide/suites.md``.
 
+    ``limits``, resolved the same way, names a site profile of limits
+    (:func:`ocean_metrics.limits.load`): its entries replace the shipped defaults of the
+    same name, and the checks are judged by the result. See "Limits" in
+    ``docs/guide/checks.md``.
+
     ``pdf_images`` picks how ``report.pdf`` stores the rasterized map images that are
     ~95% of its bytes: ``"lossless"`` (the default, matplotlib's own output, untouched)
     or ``"jpeg"`` (re-encoded afterwards with Ghostscript -- see
@@ -652,6 +662,7 @@ class SuiteConfig(BaseModel):
     pdf_images: Literal["lossless", "jpeg"] = "lossless"
     cache: bool = True
     cache_dir: str | None = None
+    limits: str | None = None
     refresh: RefreshConfig | None = None
     catalog_search_paths: list[str] = Field(default_factory=list)
     defaults: dict[str, Any] = Field(default_factory=dict)
@@ -675,11 +686,11 @@ class SuiteConfig(BaseModel):
                 )
         return v
 
-    @field_validator("cache_dir")
+    @field_validator("cache_dir", "limits")
     @classmethod
-    def _cache_dir_not_blank(cls, v: str | None) -> str | None:
+    def _path_not_blank(cls, v: str | None, info) -> str | None:
         if v is not None and not v.strip():
-            raise ValueError(f"cache_dir: must be a non-empty path, got {v!r}")
+            raise ValueError(f"{info.field_name}: must be a non-empty path, got {v!r}")
         return v
 
     @model_validator(mode="after")

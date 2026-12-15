@@ -1,0 +1,376 @@
+# The limits ocean-metrics ships: what its built-in checks judge by.
+#
+# A suite's `limits: <file>` names a site profile whose entries replace these, by
+# section and name; see "Limits" in docs/guide/checks.md and ocean_metrics/limits.py.
+# Every entry carries the basis for its numbers.
+
+# -- ranges: the values one ocean cell of model output or an input file may hold ------
+#
+# A cell outside a rule counts against it; the rule applies when more than share_pct of
+# the ocean cells are outside at some step. 0.1% keeps the few cells a model undershoots
+# by (a MARBL tracer just below zero) out of the report while any real problem is in it.
+#
+# A signed quantity (a velocity, a flux, a difference, an anomaly) needs an entry of its
+# own, or "*" reports it as negative. The shipped ones sit with the variables of their
+# file: ocean state, MARBL's diagnostics, the CDR sources, then forcing and tides.
+ranges:
+  "*":
+    report: {below: 0.0, share_pct: 0.1}
+    basis: >-
+      A variable with no entry of its own is taken for a concentration, which cannot
+      be negative.
+  temp: &temp
+    report: {below: -2.5, above: 36.0, share_pct: 0.1}
+    basis: >-
+      Seawater freezes near -1.9 degC; no open ocean is warmer than about 35 degC.
+  insitu_temp: *temp
+  sst: *temp
+  salt:
+    report: {below: 0.0, above: 42.0, share_pct: 0.1}
+    basis: Open-ocean salinity is 30-40 PSU; only enclosed seas pass 40.
+  sss:
+    report: {below: 0.0, above: 42.0, share_pct: 0.1}
+    basis: The salinity restoring field is a salinity (see salt).
+  u: &speed
+    report: {below: -3.0, above: 3.0, share_pct: 0.1}
+    basis: >-
+      Ocean currents rarely pass 2.5 m/s; faster than 3 m/s is a numerical problem.
+  v: *speed
+  ubar: *speed
+  vbar: *speed
+  zeta:
+    report: {below: -10.0, above: 10.0, share_pct: 0.1}
+    basis: >-
+      Tides and surges move the free surface a few meters; 10 m is a numerical problem.
+  w:
+    report: {below: -1.0, above: 1.0, share_pct: 0.1}
+    basis: >-
+      Vertical velocity (m/s) is signed. It stays under about 0.05 m/s even at fronts
+      and over steep topography; faster than 1 m/s is a numerical problem.
+  rho:
+    report: {below: -50.0, above: 50.0, share_pct: 0.1}
+    basis: >-
+      ROMS' density anomaly, density at surface pressure minus the namelist's rho0, is
+      signed. Seawater is 1020-1030 kg/m3 and fresh water about 1000, so it is +20 to
+      +30 with C-Star's rho0 of 1000, and down to about -30 with a rho0 of 1027.
+  pH:
+    report: {below: 6.5, above: 9.0, share_pct: 0.1}
+    missing_value: 0.0
+    basis: >-
+      Seawater pH stays within about 7.3-8.5, even in a CDR plume. MARBL writes pH 0
+      where it does not compute (the domain's edge ring; the abiotic carbonate system
+      when it is off), and pH 0 is impossible, so a 0 is read as not computed.
+  # MARBL's diagnostics that are differences, fluxes or tendencies: signed.
+  FG_CO2: &air_sea
+    report: {below: -0.1, above: 0.1, share_pct: 0.1}
+    basis: >-
+      The air-sea CO2 flux (mmol/m2/s) is signed by its direction. It stays within
+      about 0.002 even over a CDR release; past 0.1 is a unit slip (in MARBL's own
+      nmol/cm2/s the number is 100 times larger).
+  FG_ALT_CO2: *air_sea
+  DpCO2: &dpco2
+    report: {below: -1000.0, above: 10000.0, share_pct: 0.1}
+    basis: >-
+      Ocean minus atmospheric pCO2 (ppm) is signed. It is never below minus the
+      atmosphere's (about -420), and a DIC release can raise it to a few thousand.
+  DpCO2_ALT_CO2: *dpco2
+  DCO2STAR: &dco2star
+    report: {below: -1000.0, above: 1000.0, share_pct: 0.1}
+    basis: >-
+      Dissolved CO2 minus its saturation value (mmol/m3) is signed. CO2* itself is
+      about 10-30 at the surface, so a difference past 1000 is a unit slip.
+  DCO2STAR_ALT_CO2: *dco2star
+  AOU:
+    report: {below: -500.0, above: 500.0, share_pct: 0.1}
+    basis: >-
+      Oxygen saturation minus oxygen (mmol/m3) is signed: negative where
+      photosynthesis supersaturates the water. Saturation stays under about 470.
+  Jint_Ctot: &jint
+    report: {below: -0.001, above: 0.001, share_pct: 0.1}
+    basis: >-
+      A column integral of MARBL's conservative sources and sinks (mmol/m2/s), of
+      either sign and rounding-sized (about 1e-18). One as large as an air-sea flux
+      means the element is not conserved.
+  Jint_Ntot: *jint
+  Jint_Ptot: *jint
+  Jint_Sitot: *jint
+  Jint_Fetot: *jint
+  # MARBL's restoring tendencies (per second, in the tracer's units).
+  PO4_RESTORE_TEND: &restore
+    report: {below: -1.0, above: 1.0, share_pct: 0.1}
+    basis: >-
+      Restoring moves a tracer toward a climatology by its difference from the target
+      over days, in either direction: far under 1 per second in the tracer's units.
+  NO3_RESTORE_TEND: *restore
+  SiO3_RESTORE_TEND: *restore
+  NH4_RESTORE_TEND: *restore
+  Fe_RESTORE_TEND: *restore
+  Lig_RESTORE_TEND: *restore
+  O2_RESTORE_TEND: *restore
+  DIC_RESTORE_TEND: *restore
+  DIC_ALT_CO2_RESTORE_TEND: *restore
+  ALK_RESTORE_TEND: *restore
+  ALK_ALT_CO2_RESTORE_TEND: *restore
+  DOC_RESTORE_TEND: *restore
+  DON_RESTORE_TEND: *restore
+  DOP_RESTORE_TEND: *restore
+  DOPr_RESTORE_TEND: *restore
+  DONr_RESTORE_TEND: *restore
+  DOCr_RESTORE_TEND: *restore
+  zooC_RESTORE_TEND: *restore
+  spChl_RESTORE_TEND: *restore
+  spC_RESTORE_TEND: *restore
+  spP_RESTORE_TEND: *restore
+  spFe_RESTORE_TEND: *restore
+  spCaCO3_RESTORE_TEND: *restore
+  diatChl_RESTORE_TEND: *restore
+  diatC_RESTORE_TEND: *restore
+  diatP_RESTORE_TEND: *restore
+  diatFe_RESTORE_TEND: *restore
+  diatSi_RESTORE_TEND: *restore
+  diazChl_RESTORE_TEND: *restore
+  diazC_RESTORE_TEND: *restore
+  diazP_RESTORE_TEND: *restore
+  diazFe_RESTORE_TEND: *restore
+  # The CDR module's sources, per cell (meq/s for alkalinity, mmol/s for DIC).
+  ALK_source: &cdr_source
+    report: {below: -1.0e9, above: 1.0e9, share_pct: 0.1}
+    basis: >-
+      A CDR release or removal rate is signed. A project of 1 Mt CO2 a year moves
+      about 7e5 mmol/s in all, so past 1e9 in one cell is a unit slip.
+  ALK_ALT_source: *cdr_source
+  DIC_source: *cdr_source
+  DIC_ALT_source: *cdr_source
+  Tair: &air_temp
+    report: {below: -60.0, above: 60.0, share_pct: 0.1}
+    basis: Beyond the coldest and hottest air temperatures recorded (degC).
+  tair: *air_temp
+  qair:
+    report: {below: 0.0, above: 0.05, share_pct: 0.1}
+    basis: Specific humidity of saturated tropical air is about 0.03 kg/kg.
+  swrad:
+    report: {below: 0.0, above: 1500.0, share_pct: 0.1}
+    basis: The solar constant is 1361 W/m2; the surface gets less.
+  lwrad:
+    report: {below: 0.0, above: 800.0, share_pct: 0.1}
+    basis: Downward longwave radiation stays under about 500 W/m2.
+  uwnd: &wind
+    report: {below: -50.0, above: 50.0, share_pct: 0.1}
+    basis: Faster than a strong hurricane's surface wind (m/s).
+  vwnd: *wind
+  xco2: &co2
+    report: {below: 150.0, above: 1000.0, share_pct: 0.1}
+    basis: >-
+      Atmospheric CO2 has been 180-420 ppm; 150-1000 allows for scenarios and unit
+      slips stand out.
+  pco2_air: *co2
+  pco2_air_alt: *co2
+  # Surface fluxes, signed by direction: a flux-forcing file's (sustr in N/m2, shflux
+  # in W/m2, swflux in cm/day) and ucla-roms' surface-flux output (divided by rho0, or
+  # rho0 * cp: m2/s2, degC m/s, m/s).
+  sustr: &stress
+    report: {below: -10.0, above: 10.0, share_pct: 0.1}
+    basis: >-
+      Wind stress is about 5 N/m2 in a hurricane, and 1000 times smaller divided by
+      rho0 as ucla-roms writes it; past 10 is a unit slip.
+  svstr: *stress
+  shflux:
+    report: {below: -3000.0, above: 3000.0, share_pct: 0.1}
+    basis: >-
+      Net surface heat flux (W/m2): about -1000 in a cold-air outbreak, and the sun
+      gives at most the solar constant, 1361.
+  shflx: &kinematic_heat
+    report: {below: -0.01, above: 0.01, share_pct: 0.1}
+    basis: >-
+      Net surface heat flux divided by rho0 * cp (degC m/s): 1000 W/m2 is about
+      2.4e-4.
+  shflx_rst: *kinematic_heat
+  swflux:
+    report: {below: -1000.0, above: 1000.0, share_pct: 0.1}
+    basis: >-
+      Freshwater flux, evaporation minus precipitation (cm/day): a downpour of 100 mm
+      an hour is 240 cm/day.
+  swflx: &freshwater
+    report: {below: -0.001, above: 0.001, share_pct: 0.1}
+    basis: >-
+      Freshwater flux (m/s), evaporation minus precipitation, or evaporation alone,
+      which is negative where vapor condenses: 100 mm of rain an hour is about 3e-5.
+  evap: *freshwater
+  ssflx: &salt_flux
+    report: {below: -0.01, above: 0.01, share_pct: 0.1}
+    basis: >-
+      Surface salt flux (PSU m/s): salinity times the freshwater flux, about 35 times
+      its 3e-5 m/s in a downpour.
+  ssflx_rst: *salt_flux
+  vflux_ALK: &tracer_flux
+    report: {below: -10.0, above: 10.0, share_pct: 0.1}
+    basis: >-
+      A surface flux of alkalinity or DIC (mmol/m2/s), from dilution by the freshwater
+      flux or from restoring: 2300 mmol/m3 times a downpour's 3e-5 m/s is about 0.07.
+  vflux_DIC: *tracer_flux
+  vflux_ALK_ALT_CO2: *tracer_flux
+  vflux_DIC_ALT_CO2: *tracer_flux
+  alkflx_rst: *tracer_flux
+  dicflx_rst: *tracer_flux
+  # A tidal file's harmonics: real and imaginary parts, signed.
+  ssh_Re: &tide_ssh
+    report: {below: -20.0, above: 20.0, share_pct: 0.1}
+    basis: >-
+      A tidal elevation harmonic (m) is signed. The largest tides, in the Bay of
+      Fundy, have an amplitude under 9 m; past 20 m is a unit slip.
+  ssh_Im: *tide_ssh
+  pot_Re: &tide_pot
+    report: {below: -2.0, above: 2.0, share_pct: 0.1}
+    basis: The equilibrium tidal potential (m) is signed and under about 0.5 m.
+  pot_Im: *tide_pot
+  u_Re: &tide_speed
+    report: {below: -15.0, above: 15.0, share_pct: 0.1}
+    basis: >-
+      A tidal current harmonic (m/s) is signed. The fastest tidal currents, in narrow
+      straits, run about 10 m/s; past 15 m/s is a unit slip.
+  u_Im: *tide_speed
+  v_Re: *tide_speed
+  v_Im: *tide_speed
+
+# -- rivers: the values river water may carry (per tracer, in the file's units) --------
+#
+# Generous: crossing one means a unit slip or a corrupt value, not a dirty river. Only
+# active rivers count, at the steps they flow.
+rivers:
+  "*":
+    report: {below: 0.0}
+    basis: A concentration cannot be negative.
+  temp:
+    report: {below: -2.5, above: 40.0}
+    basis: Colder than freezing seawater or hotter than a desert river is wrong (degC).
+  salt:
+    report: {below: 0.0, above: 1.0}
+    basis: >-
+      River water is fresh; an estuary mouth is a few PSU, but an input above 1 is
+      flagged to be looked at.
+  NO3: &nitrogen
+    report: {below: 0.0, above: 500.0}
+    basis: Heavily polluted rivers carry about 100-300 mmol/m3 of nitrate.
+  NH4: *nitrogen
+  PO4:
+    report: {below: 0.0, above: 50.0}
+    basis: Several times what a polluted river carries (mmol/m3).
+  SiO3:
+    report: {below: 0.0, above: 1000.0}
+    basis: Several times what a silica-rich river carries (mmol/m3).
+  Fe: &iron
+    report: {below: 0.0, above: 100.0}
+    basis: Several times what an iron-rich river carries (mmol/m3).
+  Lig: *iron
+  O2:
+    report: {below: 0.0, above: 600.0}
+    basis: River water is near saturation, about 250-450 mmol/m3.
+  ALK: &carbonate
+    report: {below: 0.0, above: 6000.0}
+    basis: >-
+      Hard-water rivers reach 3000-4000 mmol/m3 and seawater is about 2300, so 6000 is a
+      unit slip.
+  ALK_ALT_CO2: *carbonate
+  DIC: *carbonate
+  DIC_ALT_CO2: *carbonate
+  DOC: &doc
+    report: {below: 0.0, above: 2000.0}
+    basis: Blackwater rivers carry a few hundred to about 1500 mmol/m3 of DOC.
+  DOCr: *doc
+  DON: &don
+    report: {below: 0.0, above: 200.0}
+    basis: About a tenth of the DOC bound (mmol/m3).
+  DONr: *don
+  DOP: &dop
+    report: {below: 0.0, above: 20.0}
+    basis: About a hundredth of the DOC bound (mmol/m3).
+  DOPr: *dop
+
+# -- checks: the number a check's record carries, by check id ---------------------------
+checks:
+  health.nonfinite:
+    stop: {above: 0}
+    basis: >-
+      NaN or Inf in an ocean cell of model output means the run has blown up. The value
+      is the count of such cells at the worst restart.
+  health.copy:
+    report: {above: 0}
+    basis: >-
+      A variable identical to another everywhere: ALK_ALT_CO2 equal to ALK means the
+      CDR perturbation never entered. The value is how many restarts.
+  health.all_zero:
+    report: {above: 0}
+    basis: A variable that is zero in every ocean cell. The value is how many restarts.
+  health.not_computed: &not_computed
+    report: {above: 0}
+    basis: >-
+      ucla-roms does not run MARBL on the domain's edge ring, so a ranges entry's
+      missing_value (MARBL's 0) there is expected and not judged. Off the ring, in a
+      field computed elsewhere, it means MARBL did not run where it should have: a
+      tile, or a whole step, left out. The value is the percent of the ocean cells off
+      the edge ring holding it, at the worst step.
+  health.never_computed: &never_computed
+    info: {above: 0}
+    basis: >-
+      A field holding its ranges entry's missing_value in every ocean cell of every
+      step was never computed: right for a component switched off (MARBL_ABIO_PH_SURF
+      without the abiotic carbonate system). The value is how many steps.
+  health.layer_depth:
+    report: {above: 0.1}
+    basis: >-
+      A boundary-layer depth (hbls, hbbl) lies between 0 and the deepest water column
+      (h + zeta) of its cell and the eight around it, plus 1%, since KPP smooths it
+      across them (an edge cell takes its inward neighbor's value, and bound). The
+      value is the percent of ocean cells outside that at the worst restart; over 0.1%
+      is a problem, not a rounding at the bottom.
+  health.step:
+    report: {above: 20}
+    basis: >-
+      A change between adjacent restarts more than 20 times the series' median rate
+      (and over 0.1% of its value) is a restart or forcing discontinuity, not drift.
+      The value is that ratio.
+  health.repeat:
+    report: {above: 0}
+    basis: >-
+      A restart identical to the previous one: the same file written twice, or a field
+      the model no longer updates. The value is how many restarts (a share in percent
+      for a whole restart).
+  inputs.nonfinite:
+    stop: {above: 0}
+    basis: >-
+      NaN or Inf in an ocean cell of an input file reaches the model. The value is the
+      count of such cells at the worst step.
+  inputs.copy:
+    report: {above: 0}
+    basis: A variable identical to another one of the file.
+  inputs.all_zero:
+    report: {above: 0}
+    basis: A variable that is zero in every ocean cell. The value is how many steps.
+  inputs.not_computed: *not_computed
+  inputs.never_computed: *never_computed
+  inputs.constant:
+    info: {above: 0}
+    basis: >-
+      One value at every ocean cell and step: right for a fixed forcing such as
+      atmospheric CO2, a mistake for most fields.
+  inputs.repeat:
+    report: {above: 0}
+    basis: >-
+      A step identical to the previous one: a forcing field that stopped changing. The
+      value is how many steps.
+  rivers.nonfinite:
+    stop: {above: 0}
+    basis: >-
+      A missing (NaN) river discharge or concentration reaches the model. The value is
+      the count of such values.
+  rivers.discharge:
+    report: {above: 0}
+    basis: A negative river discharge. The value is the count of such values.
+  rivers.placement:
+    report: {above: 0}
+    basis: >-
+      Rivers with discharge but no grid cell of their own in river_index: their water
+      may enter elsewhere or not at all. The value is how many rivers.
+  rivers.identical:
+    report: {above: 0}
+    basis: A river tracer equal to another in every river.
