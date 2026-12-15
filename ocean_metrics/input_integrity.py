@@ -106,7 +106,9 @@ _TITLE_WRAP = 70
 #: Bumped when the statistics a scan records, or how they are computed, change, so a
 #: cached variable from before is not served as one from after. Part of every key.
 #: 3: the counts are per rule of the limits file (``rule_counts``), not one bound.
-INPUT_VERSION = 3
+#: 4: netCDF-3 forcing read through a reference keeps its zeros, which read as NaN; the
+#: corner sample in the key can miss them (:func:`ocean_metrics.build._netcdf3_fills`).
+INPUT_VERSION = 4
 
 #: The check record (:meth:`InputHealth.checks`) each kind of problem is.
 _CHECK_OF_KIND = {
