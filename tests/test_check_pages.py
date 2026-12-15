@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import sys
 import textwrap
 
@@ -399,21 +400,31 @@ def test_a_package_of_the_same_name_in_another_folder_is_not_reused(
     assert result.checks[0].source == str(tmp_path / "b")
 
 
+def _edit_within_the_second(path, old, new):
+    """Replace ``old`` with ``new`` in ``path``, keeping its modification time."""
+    stat = path.stat()
+    path.write_text(path.read_text().replace(old, new))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+
 def test_an_edited_helper_and_a_renamed_function_are_seen_next_run(
     tmp_path, monkeypatch, package_name
 ):
+    # Bytecode on, whatever PYTHONDONTWRITEBYTECODE says, and each edit keeps the file's
+    # size and modification time: the edits a compiled copy would hide.
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
     root = tmp_path / "proj"
     _package(root, package_name, None, helper_level="pass")
     monkeypatch.syspath_prepend(str(root))
     page = {"title": "H", "check": {"call": f"{package_name}.cfl:f"}}
     assert _run(tmp_path, [page]).verdict == "pass"
-    (root / package_name / "helper.py").write_text("LEVEL = 'stop'  # edited\n")
+    _edit_within_the_second(root / package_name / "helper.py", "'pass'", "'stop'")
     assert _run(tmp_path, [page]).verdict == "stop"
-    cfl = root / package_name / "cfl.py"
-    cfl.write_text(cfl.read_text().replace("def f():", "def g():"))
+    _edit_within_the_second(root / package_name / "cfl.py", "def f():", "def g():")
     result = _run(tmp_path, [page])
     assert result.verdict == checks.UNEVALUATED
     assert "has no 'f'" in result.checks[0].message
+    assert not list(root.rglob("*.pyc"))
 
 
 def test_a_package_whose_first_import_failed_is_still_refreshed(
