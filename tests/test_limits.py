@@ -387,10 +387,15 @@ def test_the_shared_evaluator_picks_the_most_severe_applying_rule():
 
 @pytest.mark.parametrize(
     "name",
-    # what C-Star's smoke test on ucla-roms 0.17.1 output found judged as concentrations
-    ["w", "FG_CO2", "FG_ALT_CO2"],
+    [
+        # what C-Star's smoke test on ucla-roms 0.17.1 output judged as concentrations
+        *("w", "FG_CO2", "FG_ALT_CO2"),
+        # and others ucla-roms, MARBL or a tidal file hold, one of each kind
+        *("rho", "AOU", "DpCO2", "Jint_Ctot", "DIC_RESTORE_TEND", "ALK_source"),
+        *("ssh_Re", "u_Im", "sustr", "shflx", "swflx", "insitu_temp", "sst", "tair"),
+    ],
 )
-def test_a_signed_quantity_the_smoke_test_found_has_its_own_entry(name):
+def test_a_signed_quantity_has_its_own_entry(name):
     entry, limit = load().range_for(name)
     assert entry == name
     below, above = limit.report_bounds()
@@ -408,6 +413,7 @@ def test_signed_quantities_pass_and_a_concentration_still_reports(
         f["w"] = 1e-3 * half  # down in half the columns, up in the rest
         f["AOU"] = 20.0 * half  # supersaturated in half
         f["DOC"] = 10.0 * half  # a concentration: negative is a problem
+        f["fs_qd"] = -half  # the implicit free surface's solver state: not scanned
         return f
 
     monkeypatch.setattr(trh, "_fields", fields)
@@ -420,6 +426,7 @@ def test_signed_quantities_pass_and_a_concentration_still_reports(
     assert [p["variable"] for p in result.problems() if p["kind"] == "negative"] == [
         "DOC"
     ]
+    assert "fs_qd" not in set(result.steps["variable"])
     # the summary counts as tracers what its limits judge as concentrations: the
     # fixture's 11 and DOC, not temp, salt, the velocities, zeta, w or AOU
     (row,) = [
@@ -433,14 +440,14 @@ def test_signed_quantities_pass_and_a_concentration_still_reports(
 
 @pytest.fixture
 def layer_run(tmp_path, isolated_catalogs, monkeypatch):
-    """Return ``write(xi, value, zeta)``: the synthetic run with a 10 m ``hbls``.
+    """Return ``write(xi, value, zeta, bottom)``: the synthetic run with a 10 m ``hbls``.
 
-    Bottom depth is 25 m for ``xi`` under 5 and 15 m from there on; ``hbls`` is
-    ``value`` at ``(eta 4, xi)`` at the second restart, and ``zeta`` everywhere.
+    Bottom depth is ``bottom``, by default 25 m for ``xi`` under 5 and 15 m from there
+    on; ``hbls`` is ``value`` at ``(eta 4, xi)`` at the second restart, and ``zeta``
+    everywhere.
     """
     import xarray as xr
 
-    monkeypatch.setattr(trh, "BOTTOM", np.where(np.arange(trh.NX) < 5, 25.0, 15.0))
     real = trh._write_restart
     state = {}
 
@@ -457,7 +464,10 @@ def layer_run(tmp_path, isolated_catalogs, monkeypatch):
 
     monkeypatch.setattr(trh, "_write_restart", write_restart)
 
-    def write(xi, value, zeta=0.0):
+    def write(xi, value, zeta=0.0, bottom=None):
+        if bottom is None:
+            bottom = np.where(np.arange(trh.NX) < 5, 25.0, 15.0)
+        monkeypatch.setattr(trh, "BOTTOM", bottom)
         state.update(xi=xi, value=value, zeta=zeta)
         return trh.write_run(tmp_path / "run", isolated_catalogs, steps=2)
 
@@ -479,12 +489,39 @@ def _layer(result: RunHealth):
         (8, 20.0, 0.0, "report"),  # 15 m deep, and so is every neighbor
         (8, 16.5, 2.0, "pass"),  # within the 17 m column the free surface makes
         (8, -1.0, 0.0, "report"),  # never negative
+        (8, 15.1, 0.0, "pass"),  # within 1% of the 15 m column: rounding
+        (8, 15.3, 0.0, "report"),  # 2% past it
     ],
 )
 def test_a_boundary_layer_depth_is_bounded_by_the_deepest_water_around_it(
     layer_run, xi, value, zeta, level
 ):
     assert _layer(health(layer_run(xi, value, zeta), cache=False)).level == level
+
+
+def _deep_at(*cells):
+    """Return a 15 m bottom, 25 m deep at ``cells`` (``(eta, xi)`` pairs)."""
+    bottom = np.full((trh.NY, trh.NX), 15.0)
+    for cell in cells:
+        bottom[cell] = 25.0
+    return bottom
+
+
+@pytest.mark.parametrize(
+    "xi, deep, level",
+    [
+        (4, (3, 3), "pass"),  # the deeper water is a diagonal neighbor
+        (4, (4, 2), "report"),  # two cells away: not a neighbor
+        # the edge cell holds its inward neighbor's value, smoothed over water two
+        # cells in: the edge takes that neighbor's bound
+        (0, (4, 2), "pass"),
+    ],
+)
+def test_a_boundary_layer_depth_is_bounded_by_its_eight_neighbors_and_at_an_edge(
+    layer_run, xi, deep, level
+):
+    nickname = layer_run(xi, 20.0, bottom=_deep_at(deep))
+    assert _layer(health(nickname, cache=False)).level == level
 
 
 def test_a_boundary_layer_depth_recounts_when_the_bottom_depth_changes(
@@ -504,3 +541,12 @@ def test_a_boundary_layer_depth_recounts_when_the_bottom_depth_changes(
     monkeypatch.setattr(run_health, "_open_run", corrected)
     assert _layer(health(nickname)).level == "pass"  # counted again, not cached
     assert len(calls) == 4
+
+    def masked(ds, meta):  # and the mask: the deeper columns made land
+        run = corrected(ds, meta)
+        run.mask[:, :5] = False
+        return run
+
+    monkeypatch.setattr(run_health, "_open_run", masked)
+    health(nickname)
+    assert len(calls) == 6

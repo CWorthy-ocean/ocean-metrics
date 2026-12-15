@@ -186,7 +186,7 @@ class Rule(BaseModel):
             math.inf if self.above is None else self.above,
         )
 
-    def is_sign(self) -> bool:
+    def is_nonnegative(self) -> bool:
         """Whether this is "not below zero" alone, anywhere: a concentration's rule."""
         return self.below == 0 and self.above is None and self.where is None
 
@@ -278,7 +278,7 @@ class RangeVerdict:
     @property
     def negative(self) -> bool:
         """Whether the deciding rule is "not below zero" alone: a negative value."""
-        return self.rule is not None and self.rule.is_sign()
+        return self.rule is not None and self.rule.is_nonnegative()
 
 
 def _rules(value: Any) -> Any:

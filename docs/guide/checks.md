@@ -56,7 +56,7 @@ stops a run by itself.
 Which level a finding gets is decided by the [limits](#limits), not by the code. (A few
 detection details stay in the code: a sudden step must also change a series by 0.1%,
 and a boundary-layer depth is bounded by the deepest water column around its cell,
-since ROMS' KPP smooths it across neighboring cells.) The shipped
+plus 1%, since ROMS' KPP smooths it across neighboring cells.) The shipped
 defaults give:
 
 - **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
@@ -220,8 +220,12 @@ In `ranges`, a rule is applied to every ocean cell. Two more keys say how:
 
 The shipped `*` entry treats a variable as a concentration: it reports one below zero.
 A signed variable (a velocity, a flux, a difference) needs an entry of its own, or it
-is reported as negative; the shipped file has them for the signed variables ucla-roms
-and MARBL write.
+is reported as negative. The shipped file has entries for the signed variables of
+ucla-roms' restarts, averages, CDR and surface-flux output, MARBL's diagnostics and
+tidal files. It has none for the budget terms of ucla-roms' diagnostics output
+(`u_adv`, `temp_advx`, `DIC_mixz`, ...): a page that reads that file needs a site
+entry for each. A `negative` problem on a variable that is not a concentration means an entry
+is missing.
 
 Halifax's rule (D41), "temperature below -2 °C stops the run, except in cells shallower
 than 20 m, where it is reported unless below -3 °C":

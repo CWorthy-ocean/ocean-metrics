@@ -111,9 +111,19 @@ TEST_MODE_BANNER = (
     "Test mode: values are not physical (grid strided, restarts thinned)."
 )
 
-#: Variables never scanned: ROMS's barotropic work arrays, river masks and the clock.
+#: Variables never scanned: ROMS's barotropic work arrays, the implicit free surface's
+#: solver state, river masks and the clock.
 _SKIP = frozenset(
     {
+        "fs_delta",
+        "fs_gru",
+        "fs_grv",
+        "fs_mgcu",
+        "fs_mgcv",
+        "fs_mge0",
+        "fs_qd",
+        "fs_udu",
+        "fs_udv",
         "DU_avg1",
         "DV_avg1",
         "DU_avg2",
@@ -674,7 +684,9 @@ def _layer_bound(run: _Run, zeta: np.ndarray) -> np.ndarray:
     smooths them with their eight neighbors (ucla-roms' ``lmd_kpp_smooth_hbl.h``, with
     no bound after), so a shallow cell beside deeper water may hold a layer deeper than
     itself. The bound is the deepest water column of the cell and its ocean neighbors,
-    with :data:`_LAYER_SLACK`; ``zeta`` is the step's free surface.
+    with :data:`_LAYER_SLACK`; ``zeta`` is the step's free surface. A cell of the
+    domain's outer ring is given its inward neighbor's value (``lmd_kpp_tile.h``), so
+    it takes that neighbor's bound too.
     """
     depth = np.where(run.mask, run.h + np.nan_to_num(zeta), -np.inf)
     padded = np.pad(depth, 1, constant_values=-np.inf)
@@ -683,6 +695,12 @@ def _layer_bound(run: _Run, zeta: np.ndarray) -> np.ndarray:
     for di in range(3):
         for dj in range(3):
             np.maximum(deepest, padded[di : di + ny, dj : dj + nx], out=deepest)
+    if ny > 1:  # rows first, so a corner takes its diagonal neighbor's through both
+        np.maximum(deepest[0], deepest[1], out=deepest[0])
+        np.maximum(deepest[-1], deepest[-2], out=deepest[-1])
+    if nx > 1:
+        np.maximum(deepest[:, 0], deepest[:, 1], out=deepest[:, 0])
+        np.maximum(deepest[:, -1], deepest[:, -2], out=deepest[:, -1])
     return deepest * (1.0 + _LAYER_SLACK)
 
 
@@ -1179,8 +1197,8 @@ def health(
         levels of the records. ``None`` is the shipped defaults
         (:func:`ocean_metrics.limits.load`). A cached restart is reused only for the
         rules it was counted against (their bounds and ``where``, for every variable:
-        a restart is cached whole), and for the bottom depth when a rule has a
-        ``where`` or a boundary-layer depth is scanned.
+        a restart is cached whole), and for the bottom depth and mask when a rule has
+        a ``where`` or a boundary-layer depth is scanned.
     """
     from ocean_metrics import cache as _cache
     from ocean_metrics import catalog, sources
@@ -1195,9 +1213,11 @@ def health(
         r.where is not None for rules in run.rules.values() for _, r in rules
     ):
         # a where: rule's counts, and a boundary-layer depth's, depend on the bottom
-        # depth too, which the catalog's fingerprint does not see (a grid corrected in
-        # place)
-        bottom = hashlib.sha256(np.ascontiguousarray(run.h).tobytes()).hexdigest()
+        # depth and the mask too, which the catalog's fingerprint does not see (a grid
+        # corrected in place)
+        grid = hashlib.sha256(np.ascontiguousarray(run.h).tobytes())
+        grid.update(np.ascontiguousarray(run.mask).tobytes())
+        bottom = grid.hexdigest()
         rules_key = f"{rules_key}:{bottom[:16]}"
     scan = None  # reopened in blocks only once a step is not in the cache
     times = run.ds.indexes[run.tdim]
@@ -2212,7 +2232,9 @@ class RunHealth:
                 1
                 for v in table["variable"]
                 if v not in _LAYER_DEPTHS
-                and any(r.is_sign() for _, r in self.limits.range_for(v)[1].rules())
+                and any(
+                    r.is_nonnegative() for _, r in self.limits.range_for(v)[1].rules()
+                )
             )
             items = [sticky(f"{p['variable']} {_pct(p['worst_pct'])}%") for p in neg]
             still = sum(1 for p in neg if p["latest_pct"] > 0)
