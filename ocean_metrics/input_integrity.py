@@ -67,7 +67,14 @@ import pandas as pd
 
 from ocean_metrics.checks import UNEVALUATED, CheckRecord, judge
 from ocean_metrics.config import INPUT_DRAWS
-from ocean_metrics.limits import Limit, Limits, Rule, count_cells, resolve
+from ocean_metrics.limits import (
+    Limit,
+    Limits,
+    Rule,
+    computed_cells,
+    count_cells,
+    resolve,
+)
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.run_health import (
     _FIG_MAX_H,
@@ -84,6 +91,10 @@ from ocean_metrics.run_health import (
     _meters,
     _mid_lon,
     _minus,
+    _missing_inside,
+    _not_computed_finding,
+    _not_computed_flag,
+    _not_computed_steps,
     _workers,
 )
 from ocean_metrics.units import display
@@ -108,7 +119,9 @@ _TITLE_WRAP = 70
 #: 3: the counts are per rule of the limits file (``rule_counts``), not one bound.
 #: 4: netCDF-3 forcing read through a reference keeps its zeros, which read as NaN; the
 #: corner sample in the key can miss them (:func:`ocean_metrics.build._netcdf3_fills`).
-INPUT_VERSION = 4
+#: 5: cells holding a ranges entry's ``missing_value`` are counted apart (``n_missing``).
+#: 6: and those off the domain's edge ring (``n_missing_inside``, ``n_ocean_inside``).
+INPUT_VERSION = 6
 
 #: The check record (:meth:`InputHealth.checks`) each kind of problem is.
 _CHECK_OF_KIND = {
@@ -152,6 +165,9 @@ _COLUMNS = (
     "n_fin",
     "n_nan",
     "n_inf",
+    "n_missing",
+    "n_missing_inside",
+    "n_ocean_inside",
     "n_neg",
     "n_bad",
     "rule_counts",
@@ -528,6 +544,7 @@ def _stats(
     rules: list[tuple[str, Rule]],
     h: np.ndarray | None,
     offset: int,
+    missing: float | None = None,
 ) -> dict[str, Any]:
     """Return the statistics of one step's block ``x`` over its ocean points ``ok``.
 
@@ -539,10 +556,11 @@ def _stats(
     n_in]`` row per rule: the finite ocean cells the rule counts (all of them, or those
     its ``where`` keeps) and how many of those are outside it. A rule with a ``where``
     and no ``h`` counts ``[0, 0]`` (:func:`ocean_metrics.limits.count_cells`). ``n_bad``
-    is the cells outside any report or stop rule.
+    is the cells outside any report or stop rule. A cell holding ``missing`` (the
+    variable's ``missing_value``) is in ``n_missing`` (``n_missing_inside`` off the
+    edge ring, of ``n_ocean_inside`` ocean cells there) and in no other statistic.
     """
-    fin = np.isfinite(x)
-    fin &= ok
+    fin, unset = computed_cells(x, ok, missing)
     counts, n_bad = count_cells(rules, x, fin, h)
     n_ok = int(ok.sum()) * (x.size // ok.size)
     n_fin = int(np.count_nonzero(fin))
@@ -552,7 +570,10 @@ def _stats(
         "n_ok": n_ok,
         "n_fin": n_fin,
         "n_nan": n_nan,
-        "n_inf": n_ok - n_fin - n_nan,
+        "n_inf": n_ok - n_fin - n_nan - unset.n,
+        "n_missing": unset.n,
+        "n_missing_inside": unset.n_inside,
+        "n_ocean_inside": unset.n_ocean_inside,
         "n_neg": int(np.count_nonzero(xs < 0)),
         "n_bad": n_bad,
         "rule_counts": counts,
@@ -587,7 +608,11 @@ def _bottom(src: _Source, kind: str) -> np.ndarray | None:
 
 
 def _scan_block(
-    src: _Source, v: _Var, job: tuple, rules: list[tuple[str, Rule]]
+    src: _Source,
+    v: _Var,
+    job: tuple,
+    rules: list[tuple[str, Rule]],
+    missing: float | None = None,
 ) -> list[dict]:
     """Read one block of ``v``; return one :func:`_stats` dict per time step in it."""
     step, levels = job
@@ -595,7 +620,7 @@ def _scan_block(
     ok = src.ocean(v.kind, x.shape[-2:])
     offset = levels.start if levels is not None else 0
     h = _bottom(src, v.kind) if any(r.where for _, r in rules) else None
-    return [_stats(x[t], ok, rules, h, offset) for t in range(x.shape[0])]
+    return [_stats(x[t], ok, rules, h, offset, missing) for t in range(x.shape[0])]
 
 
 def _stamp(src: _Source, position: int) -> tuple[Any, int]:
@@ -621,7 +646,8 @@ def _scan_variable(src: _Source, v: _Var, limits: Limits) -> pd.DataFrame:
 
     Out-of-range counts are per rule of ``limits``' ``ranges:`` entry for ``v``.
     """
-    rules = limits.range_for(v.native)[1].rules()
+    limit = limits.range_for(v.native)[1]
+    rules, missing = limit.rules(), limit.missing_value
     plan = _plan(src, v, src.positions)
     jobs = [(step, lev) for step, levels in plan for lev in levels]
     _array(src, v)  # cut once, before the threads share it
@@ -635,9 +661,11 @@ def _scan_variable(src: _Source, v: _Var, limits: Limits) -> pd.DataFrame:
     workers = min(cap, len(jobs), max(1, room // max(chunk, _BLOCK_BYTES)))
     if workers > 1:
         with ThreadPoolExecutor(workers, thread_name_prefix="inputs") as pool:
-            results = list(pool.map(lambda job: _scan_block(src, v, job, rules), jobs))
+            results = list(
+                pool.map(lambda job: _scan_block(src, v, job, rules, missing), jobs)
+            )
     else:
-        results = [_scan_block(src, v, job, rules) for job in jobs]
+        results = [_scan_block(src, v, job, rules, missing) for job in jobs]
     rows, at, k = [], iter(src.positions), 0
     for _step, levels in plan:
         blocks = results[k : k + len(levels)]
@@ -663,6 +691,9 @@ def _scan_variable(src: _Source, v: _Var, limits: Limits) -> pd.DataFrame:
                         "n_fin",
                         "n_nan",
                         "n_inf",
+                        "n_missing",
+                        "n_missing_inside",
+                        "n_ocean_inside",
                         "n_neg",
                         "n_bad",
                         "n_nonzero",
@@ -1087,7 +1118,11 @@ class InputHealth:
         the run-wide ``min`` and ``max`` with ``_lon``, ``_lat``, ``_depth``, ``_level``
         and ``_time``, ``mean`` and ``std`` over every ocean cell and step,
         ``n_nonfinite`` (NaN plus Inf ocean cells at the worst step, at
-        ``nonfinite_time``), ``all_nan_steps``, ``zero_steps`` (steps all zero),
+        ``nonfinite_time``), ``all_nan_steps``, ``n_missing`` (ocean cells holding the
+        variable's ``missing_value`` at the worst step), ``not_computed_steps`` (steps
+        where every ocean cell does), ``pct_missing_inside`` (the worst share of ocean
+        cells off the edge ring that do, at ``missing_inside_time``), ``zero_steps``
+        (steps all zero),
         ``is_constant``, ``n_repeats``, ``copy_of`` and ``flags`` (those, as text).
 
         ``bound`` is the variable's report rule(s) in :attr:`limits`. The range verdict
@@ -1176,14 +1211,26 @@ class InputHealth:
                     )
             row["n_nonfinite"] = int(nonfinite.max())
             row["nonfinite_time"] = label(g.loc[nonfinite.idxmax()])
-            row["all_nan_steps"] = int(((g["n_ok"] > 0) & (g["n_fin"] == 0)).sum())
+            # no finite value and none left out as missing: NaN or Inf throughout
+            row["all_nan_steps"] = int(
+                (
+                    (g["n_ok"] > 0)
+                    & (g["n_fin"] == 0)
+                    & (g["n_missing"].fillna(0) == 0)
+                ).sum()
+            )
+            row["n_missing"] = int(g["n_missing"].fillna(0).max())
+            row["not_computed_steps"] = _not_computed_steps(g, "n_ok")
+            pct, at = _missing_inside(g)
+            row["pct_missing_inside"] = pct
+            row["missing_inside_time"] = label(at) if at is not None else ""
             lo, hi = g["min"].min(), g["max"].max()
             row["zero_steps"] = int(((g["n_fin"] > 0) & (g["n_nonzero"] == 0)).sum())
             row["is_constant"] = bool(lo == hi and lo != 0 and not np.isnan(lo))
             row["n_repeats"] = int(self._repeats(g).sum())
             row["copy_of"] = str(g["copy_of"].iloc[0])
             row["roundoff_steps"] = roundoff
-            row["flags"] = self._flags(g, row)
+            row["flags"] = self._flags(g, row, masked=not meta.get("no_mask"))
             rows.append(row)
         return pd.DataFrame(rows)
 
@@ -1252,7 +1299,7 @@ class InputHealth:
         return same
 
     @staticmethod
-    def _flags(g: pd.DataFrame, row: dict) -> str:
+    def _flags(g: pd.DataFrame, row: dict, masked: bool = True) -> str:
         n = len(g)
         flags = []
         nan = row["all_nan_steps"]
@@ -1260,6 +1307,9 @@ class InputHealth:
             flags.append("all NaN" if nan == n else f"all NaN in {nan}/{n}")
         if not int(g["n_ok"].max()):
             flags.append("no ocean cells")
+        computed = _not_computed_flag(g, "n_ok", masked)
+        if computed:
+            flags.append(computed)
         zero = row["zero_steps"]
         if zero:
             flags.append("all zero" if zero == n else f"all zero in {zero}/{n}")
@@ -1466,6 +1516,7 @@ class InputHealth:
             key = (_CHECK_OF_KIND[p["kind"]], p["source"], p["variable"])
             found.setdefault(key, []).append(p)
         out: list[CheckRecord] = []
+        bare = {s["name"] for s in self.sources if s["no_mask"]}
         for r in self.table().itertuples(index=False):
             v, src = r.variable, r.source
             when = (
@@ -1483,8 +1534,11 @@ class InputHealth:
                 "inputs.repeat": f"{name} is never identical to the previous step.",
             }
             no_value = r.all_nan_steps == r.n_steps
+            never = not no_value and r.not_computed_steps == r.n_steps
             for check, message in passes.items():
                 hits = found.pop((check, src, v), [])
+                if never and check != "inputs.nonfinite":
+                    continue  # nothing computed to judge: inputs.never_computed says so
                 if check == "inputs.range":
                     out.extend(self._range_record(r, hits, when, name))
                     continue
@@ -1519,6 +1573,35 @@ class InputHealth:
                                 if no_value
                                 else message
                             ),
+                        ),
+                        self.limits,
+                    )
+                )
+            missing = self.limits.range_for(v)[1].missing_value
+            if missing is not None:
+                check, message, value = _not_computed_finding(
+                    "inputs", name, r, missing, "step", r.missing_inside_time
+                )
+                level = None
+                if check == "inputs.not_computed" and src in bare:
+                    # every cell was counted: land, where MARBL writes the value too,
+                    # cannot be told from cells it left out
+                    value, level = None, UNEVALUATED
+                    message = (
+                        f"{name} has no land mask, so land cannot be told from cells "
+                        f"that hold {format_value(missing)} because they were not "
+                        "computed; not judged."
+                    )
+                out.append(
+                    judge(
+                        CheckRecord(
+                            id=check,
+                            source=src,
+                            quantity=v,
+                            value=value,
+                            when=when,
+                            level=level,
+                            message=message,
                         ),
                         self.limits,
                     )

@@ -80,6 +80,10 @@ def test_a_level_is_one_rule_or_a_list(tmp_path):
         "checks: {health.copy: {report: {above: 0, where: "
         "{bottom_deeper_than: 5}}, basis: x}}",  # where: outside the ranges
         "ranges: {temp: {report: {below: 0}}}",  # no basis
+        "ranges: {pH: {report: {below: 6}, missing_value: .nan, basis: x}}",  # NaN
+        "rivers: {NO3: {report: {below: 0}, missing_value: 0, basis: x}}",  # not cells
+        "checks: {health.copy: {report: {above: 0}, missing_value: 0, basis: x}}",
+        "ranges: {'*': {report: {below: 0}, missing_value: 0, basis: x}}",  # all
     ],
 )
 def test_a_bad_limits_file_is_an_error_that_names_it(tmp_path, text):
@@ -550,3 +554,154 @@ def test_a_boundary_layer_depth_recounts_when_the_bottom_depth_changes(
     monkeypatch.setattr(run_health, "_open_run", masked)
     health(nickname)
     assert len(calls) == 6
+
+
+# -- a value that means "not computed": MARBL's pH 0 -----------------------------------
+
+#: The synthetic run's ocean cells on the domain's edge ring, a level: 2 x 10 + 2 x 6.
+RING = 32
+#: And off it: the 6 x 8 inside, less the one land cell.
+INSIDE = 47
+
+
+@pytest.fixture
+def ph_run(tmp_path, isolated_catalogs, monkeypatch):
+    """Return ``write(edit=None)``: the synthetic run with MARBL's pH fields.
+
+    ``MARBL_PH_3D`` is 8 inside and 0 on the domain's edge ring, where MARBL does not
+    compute; ``MARBL_ABIO_PH_SURF`` is 0 everywhere (the abiotic system off).
+    ``edit(ph)`` changes ``MARBL_PH_3D`` at the second restart, or at every one.
+    """
+    real = trh._fields
+    state = {}
+
+    def fields(i, shift):
+        f = real(i, shift)
+        ph = np.full_like(f["temp"], 8.0)
+        ph[:, 0, :] = ph[:, -1, :] = ph[:, :, 0] = ph[:, :, -1] = 0.0
+        if state["edit"] is not None and (i == 1 or state["every"]):
+            state["edit"](ph)
+        f["MARBL_PH_3D"] = ph
+        f["MARBL_ABIO_PH_SURF"] = np.zeros_like(f["temp"])
+        return f
+
+    monkeypatch.setattr(trh, "_fields", fields)
+    n = [0]
+
+    def write(edit=None, every=False):
+        state.update(edit=edit, every=every)
+        n[0] += 1
+        return trh.write_run(tmp_path / f"run{n[0]}", isolated_catalogs, steps=2)
+
+    return write
+
+
+def _of(result: RunHealth, quantity: str) -> dict:
+    records = [r for r in result.checks() if r.quantity == quantity]
+    by_id = {r.id: r for r in records}
+    assert len(by_id) == len(records)
+    return by_id
+
+
+def test_ph_zero_on_the_edge_ring_is_not_counted(ph_run):
+    result = health(ph_run(), cache=False)
+
+    ph = _of(result, "MARBL_PH_3D")
+    assert (ph["health.range"].level, ph["health.range"].limit["name"]) == (
+        "pass",
+        "pH",
+    )
+    # left out, not taken for NaN or Inf, nor for zeros
+    assert (ph["health.nonfinite"].level, ph["health.nonfinite"].value) == ("pass", 0)
+    assert ph["health.all_zero"].level == "pass"
+    computed = ph["health.not_computed"]
+    assert (computed.level, computed.value) == ("pass", 0)
+    assert f"at most {trh.NS * RING} cells on the ring hold 0" in computed.message
+    row = result.table().set_index("variable").loc["MARBL_PH_3D"]
+    assert (row["min"], row["n_missing"], row["n_nonfinite"]) == (8.0, trh.NS * RING, 0)
+    assert "not computed" not in row["flags"]  # the ring alone is what MARBL does
+
+
+def test_a_ph_out_of_range_among_the_computed_cells_still_reports(ph_run):
+    def planted(ph):
+        ph[-1, 4, 5] = 5.0
+
+    ph = _of(health(ph_run(planted), cache=False), "MARBL_PH_3D")
+    # one cell of the computed ones: the edge ring is not in the share
+    assert ph["health.range"].level == "report"
+    assert ph["health.range"].value == pytest.approx(100.0 / (trh.NS * INSIDE))
+
+
+def _hole(ph):
+    ph[:, 3:5, 5:7] = 0.0  # a 2 x 2 tile MARBL did not run, every level
+
+
+def _blank(ph):
+    ph[:] = 0.0  # a whole restart not computed
+
+
+@pytest.mark.parametrize("edit, share", [(_hole, 400.0 / INSIDE), (_blank, 100.0)])
+def test_ph_zero_off_the_edge_ring_reports_as_not_computed(ph_run, edit, share):
+    result = health(ph_run(edit), cache=False)
+
+    ph = _of(result, "MARBL_PH_3D")
+    record = ph["health.not_computed"]
+    assert (record.level, record.value) == ("report", pytest.approx(share))
+    assert record.limit["name"] == "health.not_computed"
+    assert "health.never_computed" not in ph  # computed in the other restart
+    assert ph["health.range"].level == "pass"  # left out, not out of range
+    flags = result.table().set_index("variable").loc["MARBL_PH_3D", "flags"]
+    assert "not computed" in flags
+
+
+def test_nan_beside_the_ring_is_non_finite_not_uncomputed(ph_run):
+    def blown_up(ph):
+        ph[:, 1:-1, 1:-1] = np.nan
+
+    # NaN inside, MARBL's 0 on the ring, in every restart: a blow-up, not a field off
+    ph = _of(health(ph_run(blown_up, every=True), cache=False), "MARBL_PH_3D")
+    assert ph["health.nonfinite"].level == "stop"
+    assert "health.never_computed" not in ph
+    record = ph["health.not_computed"]
+    assert (record.level, record.value) == ("pass", 0)
+
+
+def test_a_field_never_computed_is_said_so_once_and_judged_no_further(ph_run):
+    result = health(ph_run(), cache=False)
+
+    abio = _of(result, "MARBL_ABIO_PH_SURF")
+    assert sorted(abio) == ["health.never_computed", "health.nonfinite"]
+    assert abio["health.nonfinite"].level == "pass"
+    record = abio["health.never_computed"]
+    assert (record.level, record.value) == ("info", 2)
+    assert record.limit["name"] == "health.never_computed"
+    assert "in every ocean cell of every restart" in record.message
+    assert not [p for p in result.problems() if p["variable"] == "MARBL_ABIO_PH_SURF"]
+    flags = result.table().set_index("variable").loc["MARBL_ABIO_PH_SURF", "flags"]
+    assert flags == "not computed"
+
+
+def test_a_changed_missing_value_recounts(tmp_path, ph_run, monkeypatch):
+    calls = _counting(monkeypatch)
+    nickname = ph_run()
+    assert _of(health(nickname), "MARBL_PH_3D")["health.range"].level == "pass"
+    assert len(calls) == 2
+    every_zero_counts = _site(
+        tmp_path,
+        "ranges: {pH: {report: {below: 6.5, above: 9.0, share_pct: 0.1}, basis: x}}",
+    )
+    counted = health(nickname, limits=load(every_zero_counts))
+    assert len(calls) == 4  # counted again, not served from the cache
+    assert _of(counted, "MARBL_PH_3D")["health.range"].level == "report"
+
+
+def test_a_missing_value_matches_to_single_precision():
+    from ocean_metrics.limits import computed_cells
+
+    fill = 1.0e20
+    x = np.array([[fill, float(np.float32(fill)), 3.0, 0.0]])  # float64; float32-held
+    fin, missing = computed_cells(x, np.ones_like(x, dtype=bool), fill)
+    assert fin.tolist() == [[False, False, True, True]]
+    assert missing.n == 2
+    _, zero = computed_cells(np.array([[0.0, 1e-30, -0.0]]), np.ones((1, 3), bool), 0.0)
+    assert zero.n == 2  # 0 is exact: a tiny value is a value
