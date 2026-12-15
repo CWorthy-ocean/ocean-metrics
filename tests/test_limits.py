@@ -80,6 +80,9 @@ def test_a_level_is_one_rule_or_a_list(tmp_path):
         "checks: {health.copy: {report: {above: 0, where: "
         "{bottom_deeper_than: 5}}, basis: x}}",  # where: outside the ranges
         "ranges: {temp: {report: {below: 0}}}",  # no basis
+        "ranges: {pH: {report: {below: 6}, missing_value: .nan, basis: x}}",  # NaN
+        "rivers: {NO3: {report: {below: 0}, missing_value: 0, basis: x}}",  # not cells
+        "checks: {health.copy: {report: {above: 0}, missing_value: 0, basis: x}}",
     ],
 )
 def test_a_bad_limits_file_is_an_error_that_names_it(tmp_path, text):
@@ -550,3 +553,103 @@ def test_a_boundary_layer_depth_recounts_when_the_bottom_depth_changes(
     monkeypatch.setattr(run_health, "_open_run", masked)
     health(nickname)
     assert len(calls) == 6
+
+
+# -- a value that means "not computed": MARBL's pH 0 -----------------------------------
+
+#: The synthetic run's ocean cells on the domain's edge ring, a level: 2 x 10 + 2 x 6.
+RING = 32
+
+
+@pytest.fixture
+def ph_run(tmp_path, isolated_catalogs, monkeypatch):
+    """Return ``write(planted=None)``: the synthetic run with MARBL's pH fields.
+
+    ``MARBL_PH_3D`` is 8 inside and 0 on the domain's edge ring, where MARBL does not
+    compute; ``MARBL_ABIO_PH_SURF`` is 0 everywhere (the abiotic system off).
+    ``planted`` is a pH put in one interior surface cell at the second restart.
+    """
+    real = trh._fields
+    state = {}
+
+    def fields(i, shift):
+        f = real(i, shift)
+        ph = np.full_like(f["temp"], 8.0)
+        ph[:, 0, :] = ph[:, -1, :] = ph[:, :, 0] = ph[:, :, -1] = 0.0
+        if i == 1 and state["planted"] is not None:
+            ph[-1, 4, 5] = state["planted"]
+        f["MARBL_PH_3D"] = ph
+        f["MARBL_ABIO_PH_SURF"] = np.zeros_like(f["temp"])
+        return f
+
+    monkeypatch.setattr(trh, "_fields", fields)
+    n = [0]
+
+    def write(planted=None):
+        state["planted"] = planted
+        n[0] += 1
+        return trh.write_run(tmp_path / f"run{n[0]}", isolated_catalogs, steps=2)
+
+    return write
+
+
+def _of(result: RunHealth, quantity: str) -> dict:
+    records = [r for r in result.checks() if r.quantity == quantity]
+    by_id = {r.id: r for r in records}
+    assert len(by_id) == len(records)
+    return by_id
+
+
+def test_ph_zero_where_marbl_does_not_compute_is_not_counted(ph_run):
+    result = health(ph_run(), cache=False)
+
+    ph = _of(result, "MARBL_PH_3D")
+    assert (ph["health.range"].level, ph["health.range"].limit["name"]) == (
+        "pass",
+        "pH",
+    )
+    # left out, not taken for NaN or Inf, nor for zeros
+    assert (ph["health.nonfinite"].level, ph["health.nonfinite"].value) == ("pass", 0)
+    assert ph["health.all_zero"].level == "pass"
+    computed = ph["health.not_computed"]
+    assert (computed.level, computed.value) == ("pass", 0)
+    assert f"at most {trh.NS * RING} ocean cells hold 0" in computed.message
+    row = result.table().set_index("variable").loc["MARBL_PH_3D"]
+    assert (row["min"], row["n_missing"], row["n_nonfinite"]) == (8.0, trh.NS * RING, 0)
+
+
+def test_a_ph_out_of_range_among_the_computed_cells_still_reports(ph_run):
+    ph = _of(health(ph_run(planted=5.0), cache=False), "MARBL_PH_3D")
+    # one cell of the computed ones: the edge ring is not in the share
+    computed = trh.NS * (trh.NY * trh.NX - 1 - RING)
+    assert ph["health.range"].level == "report"
+    assert ph["health.range"].value == pytest.approx(100.0 / computed)
+
+
+def test_a_field_never_computed_is_said_so_once_and_judged_no_further(ph_run):
+    result = health(ph_run(), cache=False)
+
+    abio = _of(result, "MARBL_ABIO_PH_SURF")
+    assert sorted(abio) == ["health.nonfinite", "health.not_computed"]
+    assert abio["health.nonfinite"].level == "pass"
+    record = abio["health.not_computed"]
+    assert (record.level, record.value) == ("info", 2)
+    assert record.limit["name"] == "health.not_computed"
+    assert "in every restart" in record.message
+    assert not [p for p in result.problems() if p["variable"] == "MARBL_ABIO_PH_SURF"]
+    flags = result.table().set_index("variable").loc["MARBL_ABIO_PH_SURF", "flags"]
+    assert flags == "not computed"
+
+
+def test_a_changed_missing_value_recounts(tmp_path, ph_run, monkeypatch):
+    calls = _counting(monkeypatch)
+    nickname = ph_run()
+    assert _of(health(nickname), "MARBL_PH_3D")["health.range"].level == "pass"
+    assert len(calls) == 2
+    every_zero_counts = _site(
+        tmp_path,
+        "ranges: {pH: {report: {below: 6.5, above: 9.0, share_pct: 0.1}, basis: x}}",
+    )
+    counted = health(nickname, limits=load(every_zero_counts))
+    assert len(calls) == 4  # counted again, not served from the cache
+    assert _of(counted, "MARBL_PH_3D")["health.range"].level == "report"

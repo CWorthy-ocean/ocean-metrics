@@ -69,6 +69,7 @@ __all__ = [
     "RangeVerdict",
     "Rule",
     "Where",
+    "computed_cells",
     "count_cells",
     "is_ph",
     "load",
@@ -221,6 +222,23 @@ class Rule(BaseModel):
         return text
 
 
+def computed_cells(x: Any, ok: Any, missing_value: float | None) -> tuple[Any, int]:
+    """Return ``(fin, n_missing)``: ``x``'s cells a scan counts, and those it leaves out.
+
+    ``fin`` is the finite cells of ``ok`` (the ocean) that hold a computed value: not
+    ``missing_value``, the value a ranges entry says the model writes where it does
+    not compute (:attr:`Limit.missing_value`). ``n_missing`` is how many ocean cells
+    hold exactly that value; they are neither counted nor non-finite.
+    """
+    fin = np.isfinite(x)
+    fin &= ok
+    if missing_value is None:
+        return fin, 0
+    unset = fin & (x == missing_value)
+    fin &= ~unset
+    return fin, int(np.count_nonzero(unset))
+
+
 def count_cells(
     rules: list[tuple[str, Rule]], x: Any, fin: Any, h: Any = None
 ) -> tuple[Any, int]:
@@ -287,14 +305,31 @@ def _rules(value: Any) -> Any:
 
 
 class Limit(BaseModel):
-    """The rules of one name (a variable, a tracer, a check) and the basis for them."""
+    """The rules of one name (a variable, a tracer, a check) and the basis for them.
+
+    A ``ranges`` entry may also give ``missing_value``: a value the model writes where
+    it does not compute (MARBL's 0 for pH). Cells holding exactly it are not counted
+    against the rules, nor as non-finite (:func:`computed_cells`), and a field that
+    holds it everywhere is "not computed" (``health.not_computed``,
+    ``inputs.not_computed``).
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     info: list[Rule] = Field(default_factory=list)
     report: list[Rule] = Field(default_factory=list)
     stop: list[Rule] = Field(default_factory=list)
+    missing_value: float | None = None
     basis: str = Field(min_length=1)
+
+    @field_validator("missing_value")
+    @classmethod
+    def _finite_missing_value(cls, v: float | None) -> float | None:
+        if v is not None and not math.isfinite(v):
+            raise ValueError(
+                "missing_value must be a finite number (NaN is non-finite already)"
+            )
+        return v
 
     _one_or_many = field_validator("info", "report", "stop", mode="before")(
         lambda cls, v: _rules(v)
@@ -421,6 +456,11 @@ class Limits(BaseModel):
     def _one_number_per_rule(self) -> Limits:
         for section in ("rivers", "checks"):
             for name, limit in getattr(self, section).items():
+                if limit.missing_value is not None:
+                    raise ValueError(
+                        f"{section}: {name}: missing_value: is for cell-wise ranges "
+                        f"(the ranges: section); a {section}: entry judges one number"
+                    )
                 for level, rule in limit.rules():
                     if rule.where is not None or rule.share_pct:
                         raise ValueError(
@@ -488,14 +528,18 @@ class Limits(BaseModel):
         """Return a hash of the rules ``names`` resolve to, for a cache key.
 
         A scan's counts depend on the rules it counted against (their levels, bounds
-        and ``where``); a change to any of them must miss the cache. A rule's
-        ``share_pct`` and an entry's basis only judge the counts, and are left out.
+        and ``where``) and on the entry's ``missing_value`` (which cells are counted);
+        a change to any of them must miss the cache. A rule's ``share_pct`` and an
+        entry's basis only judge the counts, and are left out.
         """
         look = {"ranges": self.range_for, "rivers": self.river_for}[section]
         payload = {}
         for name in sorted(set(names)):
             _, limit = look(name)
-            payload[name] = [[level, r.counted()] for level, r in limit.rules()]
+            payload[name] = {
+                "rules": [[level, r.counted()] for level, r in limit.rules()],
+                "missing_value": limit.missing_value,
+            }
         text = json.dumps(payload, sort_keys=True)
         return hashlib.sha256(text.encode()).hexdigest()[:16]
 

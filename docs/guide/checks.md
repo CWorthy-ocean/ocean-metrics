@@ -60,7 +60,7 @@ plus 1%, since ROMS' KPP smooths it across neighboring cells.) The shipped
 defaults give:
 
 - **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
-- **`info`:** an input field that is constant at every cell and step.
+- **`info`:** an input field that is constant at every cell and step, and a field the model did not compute (see `missing_value` below).
 - **`report`:** everything else a check finds: values out of range in more than 0.1% of ocean cells, copies, all-zero fields, repeated restarts, sudden steps, rivers without a grid cell.
 
 ## In a suite
@@ -217,6 +217,13 @@ In `ranges`, a rule is applied to every ocean cell. Two more keys say how:
 
 - `share_pct`: how much of the cells (percent) may be outside at a step before the rule applies. The defaults report a range broken in more than 0.1% of the cells, so a tracer that dips just below zero in a few cells is not reported. Without it, one cell is enough.
 - `where`: which cells the rule counts, by the depth of the bottom: `bottom_deeper_than` or `bottom_shallower_than`, in meters.
+
+An entry, beside its rules, may give `missing_value`: a value the model writes where it
+does not compute. The shipped `pH` entry has `missing_value: 0`, since MARBL writes pH 0
+on the domain's edge ring and for the abiotic carbonate system when it is off. Cells
+holding exactly that value are left out of the counts, and are not taken for NaN. A field
+that holds it in every ocean cell gets one `health.not_computed` (or
+`inputs.not_computed`) record instead of its other checks.
 
 The shipped `*` entry treats a variable as a concentration: it reports one below zero.
 A signed variable (a velocity, a flux, a difference) needs an entry of its own, or it

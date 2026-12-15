@@ -888,3 +888,34 @@ def test_a_rounding_step_does_not_count_against_any_rule():
     out, _ = InputHealth._without_roundoff(g, "swrad", site)
     assert out["rule_counts"].tolist() == ["[[0, 100]]", "[[3, 100]]"]
     assert g["rule_counts"].tolist() == ["[[87, 100]]", "[[3, 100]]"]
+
+
+def test_ph_zero_where_marbl_did_not_compute_is_left_out_of_an_input(inputs):
+    """A restart used as initial conditions holds MARBL's pH 0 where it did not run."""
+    root = inputs["root"]
+    ph = np.full((NT, NY, NX), 8.0)
+    ph[:, 0, :] = ph[:, -1, :] = ph[:, :, 0] = ph[:, :, -1] = 0.0
+    dims = ("time", "eta_rho", "xi_rho")
+    xr.Dataset(
+        {"MARBL_PH_SURF": (dims, ph), "MARBL_ABIO_PH_SURF": (dims, 0.0 * ph)},
+        coords={"time": _days(NT)},
+    ).to_netcdf(root / "ph.nc")
+    cat = build.new_catalog(title="ph")
+    build.add_forcing_source(cat, "phsurf", root / "ph.nc", root / "grid.nc")
+    build.save(cat, root / "cats" / "ph.yaml")
+    result = input_health("phsurf")
+
+    ring = 2 * NX + 2 * (NY - 2) - 1  # the edge ring's ocean cells: one is land
+    row = _row(result, "MARBL_PH_SURF")
+    assert (row["n_missing"], row["n_nonfinite"], row["all_nan_steps"]) == (ring, 0, 0)
+    assert row["min"] == 8.0
+    records = {(r.id, r.quantity): r for r in result.checks()}
+    for check in ("inputs.range", "inputs.nonfinite", "inputs.not_computed"):
+        assert records[(check, "MARBL_PH_SURF")].level == "pass", check
+    abio = {r.id: r for r in result.checks() if r.quantity == "MARBL_ABIO_PH_SURF"}
+    assert sorted(abio) == ["inputs.nonfinite", "inputs.not_computed"]
+    assert (abio["inputs.not_computed"].level, abio["inputs.not_computed"].value) == (
+        "info",
+        NT,
+    )
+    assert _row(result, "MARBL_ABIO_PH_SURF")["flags"] == "not computed"
