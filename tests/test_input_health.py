@@ -895,6 +895,8 @@ def test_ph_zero_where_marbl_did_not_compute_is_left_out_of_an_input(inputs):
     root = inputs["root"]
     ph = np.full((NT, NY, NX), 8.0)
     ph[:, 0, :] = ph[:, -1, :] = ph[:, :, 0] = ph[:, :, -1] = 0.0
+    for cell in LAND:
+        ph[(slice(None), *cell)] = 0.0  # MARBL writes 0 on land too
     dims = ("time", "eta_rho", "xi_rho")
     xr.Dataset(
         {"MARBL_PH_SURF": (dims, ph), "MARBL_ABIO_PH_SURF": (dims, 0.0 * ph)},
@@ -902,6 +904,7 @@ def test_ph_zero_where_marbl_did_not_compute_is_left_out_of_an_input(inputs):
     ).to_netcdf(root / "ph.nc")
     cat = build.new_catalog(title="ph")
     build.add_forcing_source(cat, "phsurf", root / "ph.nc", root / "grid.nc")
+    build.add_forcing_source(cat, "phbare", root / "ph.nc", root / "bare_grid.nc")
     build.save(cat, root / "cats" / "ph.yaml")
     result = input_health("phsurf")
 
@@ -913,9 +916,17 @@ def test_ph_zero_where_marbl_did_not_compute_is_left_out_of_an_input(inputs):
     for check in ("inputs.range", "inputs.nonfinite", "inputs.not_computed"):
         assert records[(check, "MARBL_PH_SURF")].level == "pass", check
     abio = {r.id: r for r in result.checks() if r.quantity == "MARBL_ABIO_PH_SURF"}
-    assert sorted(abio) == ["inputs.nonfinite", "inputs.not_computed"]
-    assert (abio["inputs.not_computed"].level, abio["inputs.not_computed"].value) == (
-        "info",
-        NT,
-    )
+    assert sorted(abio) == ["inputs.never_computed", "inputs.nonfinite"]
+    never = abio["inputs.never_computed"]
+    assert (never.level, never.value) == ("info", NT)
     assert _row(result, "MARBL_ABIO_PH_SURF")["flags"] == "not computed"
+
+    # with no land mask, the land cell inside the ring holds 0 too: not judged
+    bare = input_health("phbare")
+    (record,) = [
+        r
+        for r in bare.checks()
+        if r.id == "inputs.not_computed" and r.quantity == "MARBL_PH_SURF"
+    ]
+    assert (record.level, record.value) == ("unevaluated", None)
+    assert "not computed" not in _row(bare, "MARBL_PH_SURF")["flags"]  # that is land

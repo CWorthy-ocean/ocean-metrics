@@ -66,6 +66,7 @@ __all__ = [
     "SECTIONS",
     "Limit",
     "Limits",
+    "Missing",
     "RangeVerdict",
     "Rule",
     "Where",
@@ -222,21 +223,55 @@ class Rule(BaseModel):
         return text
 
 
-def computed_cells(x: Any, ok: Any, missing_value: float | None) -> tuple[Any, int]:
-    """Return ``(fin, n_missing)``: ``x``'s cells a scan counts, and those it leaves out.
+@dataclass(frozen=True)
+class Missing:
+    """How many ocean cells of a block hold a ranges entry's ``missing_value``.
 
-    ``fin`` is the finite cells of ``ok`` (the ocean) that hold a computed value: not
-    ``missing_value``, the value a ranges entry says the model writes where it does
-    not compute (:attr:`Limit.missing_value`). ``n_missing`` is how many ocean cells
-    hold exactly that value; they are neither counted nor non-finite.
+    ``n`` in all, ``n_inside`` of them off the domain's edge ring (the outer row and
+    column of the field's last two axes), and ``n_ocean_inside``: the ocean cells off
+    that ring. MARBL, as ucla-roms runs it, does not compute on the edge ring, so its
+    ``missing_value`` there is expected; inside it, it is not. The ring is the domain's
+    only where the field is the whole grid; a window that reaches an edge keeps that
+    edge's cells on its own outer row or column.
+    """
+
+    n: int = 0
+    n_inside: int = 0
+    n_ocean_inside: int = 0
+
+
+def _inside(shape: tuple[int, ...]) -> Any:
+    """Return the boolean of the cells off the edge ring of the last two axes."""
+    inside = np.zeros(shape[-2:], dtype=bool)
+    inside[1:-1, 1:-1] = True
+    return inside
+
+
+def computed_cells(x: Any, ok: Any, missing_value: float | None) -> tuple[Any, Missing]:
+    """Return ``(fin, missing)``: ``x``'s cells a scan counts, and those it leaves out.
+
+    ``fin`` is the finite cells of ``ok`` (the ocean, broadcast against ``x``) that hold
+    a computed value: not ``missing_value``, the value a ranges entry says the model
+    writes where it does not compute (:attr:`Limit.missing_value`). A nonzero value
+    matches to within float32 rounding, as a file written in single precision holds
+    it; 0 matches exactly.
+    ``missing`` counts the ocean cells holding it (:class:`Missing`); they are neither
+    counted against the rules nor non-finite.
     """
     fin = np.isfinite(x)
     fin &= ok
     if missing_value is None:
-        return fin, 0
-    unset = fin & (x == missing_value)
+        return fin, Missing()
+    tol = abs(missing_value) * float(np.finfo(np.float32).eps)
+    unset = fin & (np.abs(x - missing_value) <= tol)
     fin &= ~unset
-    return fin, int(np.count_nonzero(unset))
+    inside = _inside(x.shape)
+    per_level = x.size // ok.size
+    return fin, Missing(
+        n=int(np.count_nonzero(unset)),
+        n_inside=int(np.count_nonzero(unset & inside)),
+        n_ocean_inside=int(np.count_nonzero(ok & inside)) * per_level,
+    )
 
 
 def count_cells(
@@ -308,10 +343,11 @@ class Limit(BaseModel):
     """The rules of one name (a variable, a tracer, a check) and the basis for them.
 
     A ``ranges`` entry may also give ``missing_value``: a value the model writes where
-    it does not compute (MARBL's 0 for pH). Cells holding exactly it are not counted
-    against the rules, nor as non-finite (:func:`computed_cells`), and a field that
-    holds it everywhere is "not computed" (``health.not_computed``,
-    ``inputs.not_computed``).
+    it does not compute (MARBL's 0 for pH). Cells holding it are not counted against
+    the rules, nor as non-finite (:func:`computed_cells`). Off the domain's edge ring,
+    in a field computed elsewhere, they are judged by ``health.not_computed``
+    (``inputs.not_computed``); a field holding it in every ocean cell of every step by
+    ``health.never_computed`` (``inputs.never_computed``).
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -449,6 +485,16 @@ class Limits(BaseModel):
             raise ValueError(
                 f"checks: {_STEP_CHECK}: needs a rule with above: -- how many times "
                 "the median rate of change a sudden step is looked for at"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _no_missing_value_for_every_variable(self) -> Limits:
+        if "*" in self.ranges and self.ranges["*"].missing_value is not None:
+            raise ValueError(
+                "ranges: '*': missing_value: would leave that value out of every "
+                "variable with no entry of its own (an all-zero tracer would read as "
+                "not computed); give it on the entries of the variables that use it"
             )
         return self
 

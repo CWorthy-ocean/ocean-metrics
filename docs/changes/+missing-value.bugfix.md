@@ -1,1 +1,2 @@
-Run health and the input-file checks no longer report MARBL's pH as out of range where MARBL does not compute it: a `ranges:` entry's new `missing_value` (0 for pH in the shipped limits) marks the cells left out, and a field that holds it everywhere gets one `not_computed` record at `info`.
+Run health and the input-file checks no longer report MARBL's pH as out of range on the domain's edge ring, where MARBL does not run and writes 0: a `ranges:` entry's new `missing_value` (0 for pH in the shipped limits) marks the value left out.
+* A field holding it off the edge ring, where it should have been computed, is reported (`health.not_computed`); one holding it everywhere, such as the abiotic pH when that system is off, gets one `health.never_computed` record at `info`.

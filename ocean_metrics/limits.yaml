@@ -301,13 +301,20 @@ checks:
   health.all_zero:
     report: {above: 0}
     basis: A variable that is zero in every ocean cell. The value is how many restarts.
-  health.not_computed:
+  health.not_computed: &not_computed
+    report: {above: 0}
+    basis: >-
+      ucla-roms does not run MARBL on the domain's edge ring, so a ranges entry's
+      missing_value (MARBL's 0) there is expected and not judged. Off the ring, in a
+      field computed elsewhere, it means MARBL did not run where it should have: a
+      tile, or a whole step, left out. The value is the percent of the ocean cells off
+      the edge ring holding it, at the worst step.
+  health.never_computed: &never_computed
     info: {above: 0}
     basis: >-
-      A variable whose ranges entry has a missing_value, holding it in every ocean
-      cell of a restart: the model did not compute it there. Right for a component
-      switched off (MARBL_ABIO_PH_SURF without the abiotic carbonate system), worth
-      knowing otherwise. The value is how many restarts.
+      A field holding its ranges entry's missing_value in every ocean cell of every
+      step was never computed: right for a component switched off (MARBL_ABIO_PH_SURF
+      without the abiotic carbonate system). The value is how many steps.
   health.layer_depth:
     report: {above: 0.1}
     basis: >-
@@ -339,12 +346,8 @@ checks:
   inputs.all_zero:
     report: {above: 0}
     basis: A variable that is zero in every ocean cell. The value is how many steps.
-  inputs.not_computed:
-    info: {above: 0}
-    basis: >-
-      A variable whose ranges entry has a missing_value, holding it in every ocean
-      cell of a step: not computed there (a restart used as initial conditions holds
-      MARBL's 0 pH where MARBL did not run). The value is how many steps.
+  inputs.not_computed: *not_computed
+  inputs.never_computed: *never_computed
   inputs.constant:
     info: {above: 0}
     basis: >-

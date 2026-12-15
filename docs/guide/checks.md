@@ -60,7 +60,7 @@ plus 1%, since ROMS' KPP smooths it across neighboring cells.) The shipped
 defaults give:
 
 - **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
-- **`info`:** an input field that is constant at every cell and step, and a field the model did not compute (see `missing_value` below).
+- **`info`:** an input field that is constant at every cell and step, and a field the model never computed (see `missing_value` below).
 - **`report`:** everything else a check finds: values out of range in more than 0.1% of ocean cells, copies, all-zero fields, repeated restarts, sudden steps, rivers without a grid cell.
 
 ## In a suite
@@ -220,10 +220,23 @@ In `ranges`, a rule is applied to every ocean cell. Two more keys say how:
 
 An entry, beside its rules, may give `missing_value`: a value the model writes where it
 does not compute. The shipped `pH` entry has `missing_value: 0`, since MARBL writes pH 0
-on the domain's edge ring and for the abiotic carbonate system when it is off. Cells
-holding exactly that value are left out of the counts, and are not taken for NaN. A field
-that holds it in every ocean cell gets one `health.not_computed` (or
-`inputs.not_computed`) record instead of its other checks.
+where it does not run. Cells holding that value are left out of the range counts and the
+statistics, and are not taken for NaN. Where they are, decides what is said:
+
+- On the domain's edge ring, where ucla-roms never runs MARBL: nothing; it is expected.
+- Off the ring, in a field computed elsewhere (a tile, or a whole restart, MARBL did not
+  run): `health.not_computed` (`inputs.not_computed` for an input file), `report` by
+  default; its value is the percent of the ocean cells off the ring holding it.
+- In every ocean cell of every restart (the abiotic carbonate system switched off):
+  `health.never_computed`, `info` by default, in place of the range, copy, all-zero and
+  repeat checks; the field still gets `health.nonfinite`. A field that should have been
+  computed but never was reads the same: look at the record if MARBL was on.
+
+Telling land from cells left out takes the grid's land mask: an input file scanned
+without one has its `inputs.not_computed` record `unevaluated`.
+
+A site file's own `pH` entry replaces the shipped one whole, `missing_value` included:
+copy `missing_value: 0` into it, or MARBL's edge ring is reported out of range.
 
 The shipped `*` entry treats a variable as a concentration: it reports one below zero.
 A signed variable (a velocity, a flux, a difference) needs an entry of its own, or it
@@ -276,8 +289,9 @@ way back after a `stop`: change the limit (with its basis), and run the check ag
 **Mistakes in a site file.** A rule with a bound that is not a finite number, a
 `share_pct` outside 0 to 100, a `ranges:` entry named with a boundary side (`temp_south`:
 the side is dropped before a lookup, so name it `temp`), a `checks:` entry for a check
-judged by its ranges (`health.range`), and a `health.step` entry with no `above:` are
-refused when the file loads, as is a `share_pct` of 100 or more. A name that nothing in
+judged by its ranges (`health.range`), a `health.step` entry with no `above:`, and a
+`missing_value` that is not a finite number, or is given on `*` or outside `ranges:`,
+are refused when the file loads, as is a `share_pct` of 100 or more. A name that nothing in
 the run looks up (a misspelled variable or check id, or an entry for another suite's
 pages) cannot be told from a project's own, so a run lists, in its log, every entry of
 the site file that judged nothing in it. A `where:` rule that counts no cell (no water
