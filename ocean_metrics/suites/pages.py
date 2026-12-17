@@ -48,17 +48,25 @@ An ``inputs:`` page draws the integrity table of :func:`ocean_metrics.input_heal
 one or more input-file sources (``sources:``, a list of catalog names or ``{name, label,
 vars}`` mappings; placeholders expand to nested lists, which :func:`expand` flattens).
 Its ``time`` is passed as written: a forcing file's time axis is not the run's.
+
+A ``check:`` page runs a project's own check, ``{call: "package.module:function", args:
+{...}}``. :func:`expand` fills the ``{placeholders}`` of ``call`` and ``args`` from
+``defaults:`` and ``for_each``; :func:`build` imports the module with :mod:`importlib`
+(nothing is evaluated from text), calls the function with ``args`` as keyword arguments,
+keeps the check records it returns (:func:`_build_check`) and draws them as a table.
 """
 
 from __future__ import annotations
 
 import calendar
 import copy
+import importlib
 import re
 import warnings
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
 from itertools import product
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
@@ -78,6 +86,7 @@ from ocean_metrics.comparison import (
 )
 from ocean_metrics.config import (
     COMPARE_DRAWS,
+    check_call,
     check_diagnostic_draw,
     check_draw,
     summary_kinds,
@@ -86,12 +95,15 @@ from ocean_metrics.plot.spec import UnusableOptions
 from ocean_metrics.table import _collapse_range
 
 __all__ = [
+    "CHECK_KINDS",
     "COMPARE_DRAWS",
     "STEP_REGISTRY",
     "MetricRecord",
     "PageSkipped",
     "build",
+    "check_key",
     "expand",
+    "page_unevaluated",
     "self_check_page",
     "self_check_problem",
 ]
@@ -965,7 +977,7 @@ class ExpandedPage:
 
     title: str
     #: "field" | "compare" | "summary" | "section" | "XY" | "TS" | "health" | "rivers"
-    #: | "inputs"
+    #: | "inputs" | "check"
     kind: str
     kwargs: dict[str, Any]
     plot: dict[str, Any]
@@ -1403,6 +1415,26 @@ def _expand_inputs_page(
     kwargs.setdefault("draw", INPUT_DRAWS[0])
     check_diagnostic_draw(title, "inputs", kwargs["draw"])
     return kwargs
+
+
+def _expand_check_page(
+    page: Any, namespace: dict[str, Any], *, title: str
+) -> dict[str, Any]:
+    """Resolve one ``check:`` page into ``{"call": ..., "args": {...}}``.
+
+    ``call`` and ``args`` are filled from ``defaults:`` and ``for_each`` like any other
+    page's values: ``"{logs}"`` alone keeps the default's type, and inside a longer
+    string (``"{logs}/roms.out"``) it is formatted in; a literal brace is ``{{``.
+    """
+    raw = _template_value(dict(page.check), namespace, title=title)
+    check_call(title, raw["call"])
+    args = raw.get("args", {})
+    if not isinstance(args, dict):
+        raise ValueError(
+            f"page {title!r}: check: args: must resolve to a mapping of keyword "
+            f"arguments, got {type(args).__name__} ({page.check.get('args')!r})"
+        )
+    return {"call": raw["call"], "args": copy.deepcopy(args)}
 
 
 def _expand_diagnostic_page(
@@ -2054,6 +2086,17 @@ def expand(suite: Any, *, thin_dates: bool = False) -> list[ExpandedPage]:
                     )
                 )
 
+            elif page.kind == "check":
+                out.append(
+                    ExpandedPage(
+                        title=title,
+                        kind="check",
+                        kwargs=_expand_check_page(page, namespace, title=title),
+                        plot=plot,
+                        cache=False,  # a project's check reads what it likes
+                    )
+                )
+
             else:  # summary
                 kwargs = _template_value(dict(page.summary), namespace, title=title)
                 kwargs["kind"] = summary_kinds(title, kwargs)
@@ -2108,7 +2151,8 @@ def time_pins(pages: list[ExpandedPage]) -> Any:
                 walk(item)
 
     for page in pages:
-        if page.kind == "section":
+        # a check: page's args are its function's own, not the run's time selection
+        if page.kind in ("section", "check"):
             continue
         walk(page.kwargs)
         walk(page.steps)
@@ -2612,30 +2656,73 @@ def _distinct_labels(records: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+#: The page kinds whose pages judge something: each adds check records to the run (see
+#: :func:`check_key`), and a suite with none of them has no verdict.
+CHECK_KINDS = ("health", "rivers", "inputs", "check")
+
+
+def check_key(page: ExpandedPage) -> tuple:
+    """Return the key under which a page's check records are kept for the run.
+
+    Pages that share one diagnostic object (:func:`_diagnostic_object`) share the key,
+    so a scan's records are counted once however many of its figures are drawn.
+    """
+    import json
+
+    kwargs = page.kwargs
+    if page.kind == "check":  # every check: page is its own call
+        return (page.kind, page.title, json.dumps(kwargs, sort_keys=True, default=str))
+    return (
+        page.kind,
+        json.dumps(kwargs.get("sources", kwargs.get("source")), default=str),
+        json.dumps([kwargs.get("time"), kwargs.get("max_steps")], default=str),
+        page.cache,
+    )
+
+
+def page_unevaluated(page: ExpandedPage, reason: str) -> Any:
+    """Return the check record of a check page that judged nothing: ``unevaluated``."""
+    from ocean_metrics.checks import UNEVALUATED, CheckRecord
+
+    kwargs = page.kwargs
+    source = kwargs.get("source", kwargs.get("sources", kwargs.get("call")))
+    if isinstance(source, list):  # an inputs: page's {name, label, vars} mappings
+        source = ", ".join(s["name"] if isinstance(s, dict) else str(s) for s in source)
+    return CheckRecord(
+        id=f"{page.kind}.page",
+        source=str(source) if source is not None else "",
+        quantity="(all)",
+        where={"page": page.title},
+        level=UNEVALUATED,
+        message=f"page {page.title!r} judged nothing: {reason}",
+    )
+
+
 def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
     """Return the diagnostic object a ``health:``/``rivers:``/``inputs:`` page uses.
 
     Computed on the first page that needs it and shared by every later page with the
     same kind, source, time window and cache flag -- the object holds the expensive
     read, a page only picks which figures of it to draw. The shared state is
-    ``run_context`` (``{"joins": ..., "objects": {...}}``, owned by the runner):
-    ``joins`` is the list of job-segment start dates handed to
+    ``run_context`` (``{"joins": ..., "objects": {...}, "checks": {...}, "limits":
+    ...}``, owned by the runner): ``limits`` are the run's
+    (:class:`ocean_metrics.limits.Limits`, ``None`` for the defaults), handed to each
+    check; ``joins`` is the list of job-segment start dates handed to
     :func:`ocean_metrics.run_health.health`, or a no-argument callable returning it,
     called at most once and only when a health page is built. A failed computation is
     remembered too, so each page of a broken source fails at once instead of repeating
     the read.
-    """
-    import json
 
+    The object's check records (its ``checks()``) go into ``run_context["checks"]``
+    under :func:`check_key` when it is first computed, before any figure is drawn, so
+    a figure that fails to draw loses no records; a computation that fails leaves one
+    ``unevaluated`` record there instead.
+    """
     ctx = run_context if run_context is not None else {"joins": None, "objects": {}}
     objects = ctx.setdefault("objects", {})
+    records = ctx.setdefault("checks", {})
     kwargs = page.kwargs
-    key = (
-        page.kind,
-        json.dumps(kwargs.get("sources", kwargs.get("source")), default=str),
-        json.dumps([kwargs.get("time"), kwargs.get("max_steps")], default=str),
-        page.cache,
-    )
+    key = check_key(page)
     if key not in objects:
         try:
             if page.kind == "inputs":
@@ -2646,6 +2733,7 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
                     time=kwargs.get("time"),
                     max_steps=kwargs.get("max_steps"),
                     cache=page.cache,
+                    limits=ctx.get("limits"),
                 )
             elif page.kind == "health":
                 from ocean_metrics.run_health import health
@@ -2658,13 +2746,27 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
                     time=kwargs.get("time"),
                     joins=joins,
                     cache=page.cache,
+                    limits=ctx.get("limits"),
                 )
             else:
                 from ocean_metrics.river_inputs import rivers
 
-                objects[key] = rivers(kwargs["source"], time=kwargs.get("time"))
+                objects[key] = rivers(
+                    kwargs["source"], time=kwargs.get("time"), limits=ctx.get("limits")
+                )
         except Exception as exc:
             objects[key] = exc
+            records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]
+        else:
+            try:
+                records[key] = list(objects[key].checks())
+            except Exception as exc:  # a bug in checks() must not cost the figures
+                warnings.warn(
+                    f"page {page.title!r}: no check records ({type(exc).__name__}: "
+                    f"{exc})",
+                    stacklevel=2,
+                )
+                records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]
     obj = objects[key]
     if isinstance(obj, Exception):
         raise obj
@@ -2691,6 +2793,265 @@ def _build_diagnostic(page: ExpandedPage, run_context: dict[str, Any] | None):
             page.summary_table = table
     page.results = list(obj.problems())
     return results
+
+
+#: The top-level packages a ``check:`` page imported first in this process, from a
+#: folder of their own: the ones :func:`_fresh_module` imports afresh each run. A
+#: package the program had imported before is never in it.
+_CHECK_PACKAGES: set[str] = set()
+
+
+def _is_project_code(module: Any) -> bool:
+    """Return whether ``module`` is a project's own code, not an installed package.
+
+    Installed packages (in a ``site-packages`` or ``dist-packages`` folder) and the
+    standard library are imported once per process; only code run from a folder of
+    its own is imported afresh (:func:`_fresh_module`).
+    """
+    import sys
+    import sysconfig
+
+    top = module.__name__.split(".")[0]
+    if top in sys.stdlib_module_names or top == "ocean_metrics":
+        return False
+    where = getattr(module, "__file__", None) or next(
+        iter(getattr(module, "__path__", []) or []), None
+    )
+    if not where:
+        return False
+    parts = Path(where).resolve().parts
+    stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    return (
+        "site-packages" not in parts
+        and "dist-packages" not in parts
+        and not Path(where).resolve().is_relative_to(stdlib)
+    )
+
+
+def _fresh_module(name: str) -> Any:
+    """Import module ``name`` as it is on disk and on ``sys.path`` now.
+
+    A process that runs several suites (a workflow calling ``run_suite`` for each check
+    step) must not judge with code an earlier run left in :data:`sys.modules`: a check
+    edited since, a helper it imports from its own package, or a package of the same
+    name in a folder that is no longer first on the path. So a top-level package that a
+    check page imported first, and that is a project's own code
+    (:func:`_is_project_code`), is remembered (:data:`_CHECK_PACKAGES`); on every later
+    run it and every module under it are dropped from :data:`sys.modules` and imported
+    again, import-time code included. A package the calling program had imported
+    before is its own and is left alone, and so is a helper outside the package: keep
+    a project's checks in one package of their own.
+
+    No compiled copy (``__pycache__``) is written while it imports. Python trusts one
+    whose source still has the size and the whole-second modification time it was
+    compiled from, so a same-size edit made within that second (a script rewriting a
+    check) would run the old code while ``checks.json`` records the new file's sha256.
+    """
+    import sys
+
+    top = name.split(".")[0]
+    if top in _CHECK_PACKAGES:
+        for key in [k for k in sys.modules if k == top or k.startswith(top + ".")]:
+            del sys.modules[key]
+    known = top in sys.modules
+    importlib.invalidate_caches()
+    writes_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        return importlib.import_module(name)
+    finally:
+        sys.dont_write_bytecode = writes_bytecode
+        # remembered even when this import failed (a log not there yet): the next run
+        # must import the corrected package afresh, not keep the half-imported one
+        new = sys.modules.get(top)
+        if not known and new is not None and _is_project_code(new):
+            _CHECK_PACKAGES.add(top)
+
+
+def _code_identity(module: Any, call: str) -> dict[str, Any]:
+    """Return what judged: the call, the module's file and the sha256 of that file."""
+    import hashlib
+    from pathlib import Path
+
+    file = getattr(module, "__file__", None)
+    digest = None
+    if file and Path(file).is_file():
+        digest = hashlib.sha256(Path(file).read_bytes()).hexdigest()
+    return {"call": call, "file": file, "sha256": digest}
+
+
+def _load_call(
+    call: str, *, title: str, loaded: dict[str, Any] | None = None
+) -> tuple[Any, dict[str, Any]]:
+    """Import ``"package.module:function"``; return the function and its code identity.
+
+    The module is found and imported afresh once per run (:func:`_fresh_module`;
+    ``loaded`` memoizes it for the run's other pages) and the name looked up on it (a
+    dotted name walks attributes, ``module:Class.method``); nothing is evaluated from
+    text. The identity (:func:`_code_identity`) says which file judged.
+    """
+    module_name, _, name = call.partition(":")
+    loaded = loaded if loaded is not None else {}
+    try:
+        if module_name not in loaded:
+            loaded[module_name] = _fresh_module(module_name)
+        target: Any = loaded[module_name]
+    except ImportError as exc:
+        raise ImportError(
+            f"page {title!r}: check: cannot import {module_name!r} ({exc}) -- install "
+            "the project's checks, or put the folder that holds them on sys.path"
+        ) from exc
+    except SystemExit as exc:  # importing a check must not end the program either
+        raise RuntimeError(
+            f"page {title!r}: check: importing {module_name!r} called sys.exit"
+            f"({exc.code!r})"
+        ) from exc
+    identity = _code_identity(target, call)
+    for part in name.split("."):
+        try:
+            target = getattr(target, part)
+        except AttributeError as exc:
+            raise AttributeError(
+                f"page {title!r}: check: {module_name!r} has no {name!r}"
+            ) from exc
+    if not callable(target):
+        raise TypeError(f"page {title!r}: check: {call!r} is not a function")
+    return target, identity
+
+
+def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
+    """Return what a ``check:`` function returned as check records.
+
+    Each item is a :class:`~ocean_metrics.checks.CheckRecord` or a mapping of its
+    fields. An empty list judged nothing: one ``unevaluated`` record says so.
+    """
+    from collections.abc import Iterable, Mapping
+
+    from ocean_metrics.checks import CheckRecord, writable
+
+    call = page.kwargs["call"]
+    if isinstance(returned, CheckRecord):  # one record, not a list of them
+        returned = [returned]
+    if isinstance(returned, (str, bytes, Mapping)) or not isinstance(
+        returned, Iterable
+    ):
+        raise TypeError(
+            f"page {page.title!r}: check: {call} returned {type(returned).__name__}, "
+            "not a list of check records"
+        )
+    out = []
+    for item in returned:
+        if isinstance(item, CheckRecord):
+            out.append(item)
+        elif isinstance(item, Mapping):
+            try:
+                out.append(CheckRecord.model_validate(dict(item)))
+            except ValidationError as exc:
+                raise ValueError(
+                    f"page {page.title!r}: check: {call} returned a record that is "
+                    f"not one: {exc}"
+                ) from exc
+        else:
+            raise TypeError(
+                f"page {page.title!r}: check: {call} returned a "
+                f"{type(item).__name__} among its records"
+            )
+    if not out:
+        out = [page_unevaluated(page, f"{call} returned no check records")]
+    # a record that cannot be written as JSON is replaced by an unevaluated one; the
+    # check's other records stand
+    return [writable(r) for r in out]
+
+
+def _build_check(page: ExpandedPage, run_context: dict[str, Any] | None):
+    """Run a ``check:`` page: call its function and draw the records it returns.
+
+    The records go into ``run_context["checks"]`` (see :func:`check_key`) before they
+    are drawn, so a table that fails to draw loses none. A function that cannot be
+    imported, raises, or returns something that is not check records fails the page,
+    and the runner records it as ``unevaluated``.
+    """
+    ctx = run_context if run_context is not None else {}
+    fn, identity = _load_call(
+        page.kwargs["call"], title=page.title, loaded=ctx.setdefault("modules", {})
+    )
+    ctx.setdefault("hooks", []).append(identity)
+    try:
+        returned = fn(**page.kwargs["args"])
+    except SystemExit as exc:  # a check must not end the program that runs the suite
+        raise RuntimeError(
+            f"page {page.title!r}: check: {page.kwargs['call']} called sys.exit"
+            f"({exc.code!r})"
+        ) from exc
+    records = _check_records(returned, page)
+    ctx.setdefault("checks", {})[check_key(page)] = records
+    page.results = [r.model_dump(mode="json") for r in records]
+    return _records_figures(records, title=page.title)
+
+
+def _records_figures(records: list[Any], *, title: str) -> list[tuple[str, Any]]:
+    """Draw check records as a table, worst first: ``(suffix, Figure)`` pairs.
+
+    One row per record (level, check, quantity, value, message), continued on further
+    Letter pages as needed: ``""`` then ``"-2"``, ... A report page in the style of the
+    run-health summary (its table layout, :mod:`ocean_metrics.run_health`); matplotlib
+    only, like the other report tables.
+    """
+    from matplotlib.figure import Figure
+
+    from ocean_metrics.checks import UNEVALUATED, VERDICT_ORDER
+    from ocean_metrics.plot._numbers import format_value
+    from ocean_metrics.plot.typography import PAGE_W
+    from ocean_metrics.run_health import (
+        _LETTER,
+        _SUMMARY_PT,
+        _TITLE_IN,
+        _draw_grid,
+        _draw_title,
+        _lay_out,
+    )
+
+    records = sorted(
+        records, key=lambda r: -VERDICT_ORDER.index(r.level or UNEVALUATED)
+    )
+    header = ("Level", "Check", "Quantity", "Value", "What was found")
+    rows = [
+        (
+            r.level or UNEVALUATED,
+            r.id,
+            r.quantity,
+            "" if r.value is None else format_value(r.value),
+            r.message,
+        )
+        for r in records
+    ]
+
+    def lay_out(chunk):
+        return _lay_out(
+            [header, *chunk], PAGE_W - 0.6, _SUMMARY_PT, fixed={1: 1.6}, flexible=4
+        )
+
+    # as many rows to a page as fit a Letter page under the title
+    room = _LETTER[1] - _TITLE_IN - 0.25
+    heights = lay_out(rows)[2]
+    pages, start, used = [], 0, heights[0]
+    for i, h in enumerate(heights[1:]):
+        if used + h > room and i > start:
+            pages.append(rows[start:i])
+            start, used = i, heights[0]
+        used += h
+    pages.append(rows[start:])
+    out = []
+    for k, chunk in enumerate(pages):
+        cells, widths, row_heights = lay_out(chunk)
+        height = _TITLE_IN + sum(row_heights) + 0.25
+        fig = Figure(figsize=(PAGE_W, height))
+        _draw_title(fig, title if k == 0 else f"{title} (continued)", False)
+        _draw_grid(
+            fig, 0.3, height - _TITLE_IN, widths, row_heights, cells, _SUMMARY_PT
+        )
+        out.append(("" if k == 0 else f"-{k + 1}", fig))
+    return out
 
 
 def build(
@@ -2744,6 +3105,9 @@ def build(
     draws, :attr:`ExpandedPage.summary_table`, but no metric records, so the final
     ``summary:`` page stays about the comparisons. One with nothing to draw raises
     :class:`PageSkipped`.
+
+    A ``check`` page calls a project's function and draws the check records it returns
+    as a table (:func:`_build_check`).
     """
     if page.kind == "section":
         raise ValueError(
@@ -2921,6 +3285,9 @@ def build(
 
     if page.kind in ("health", "rivers", "inputs"):
         return _build_diagnostic(page, run_context)
+
+    if page.kind == "check":
+        return _build_check(page, run_context)
 
     # summary
     pooled = pooled_records or []

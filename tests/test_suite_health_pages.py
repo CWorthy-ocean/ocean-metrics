@@ -57,13 +57,13 @@ def fakes(monkeypatch):
     """Install fake ``run_health`` / ``river_inputs`` modules; return the call logs."""
     calls = {"health": [], "rivers": []}
 
-    def health(source, *, time=None, joins=None, cache=True):
+    def health(source, *, time=None, joins=None, cache=True, limits=None):
         calls["health"].append(
             {"source": source, "time": time, "joins": joins, "cache": cache}
         )
         return FakeObject("health")
 
-    def rivers(source, *, time=None):
+    def rivers(source, *, time=None, limits=None):
         calls["rivers"].append({"source": source, "time": time})
         return FakeObject("rivers")
 
@@ -346,7 +346,7 @@ def test_an_inputs_page_builds_one_shared_object_and_records_table_and_problems(
 
     calls = []
 
-    def fake(sources, *, time=None, max_steps=None, cache=True):
+    def fake(sources, *, time=None, max_steps=None, cache=True, limits=None):
         calls.append(
             {"sources": sources, "time": time, "max_steps": max_steps, "cache": cache}
         )

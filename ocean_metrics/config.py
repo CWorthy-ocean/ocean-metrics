@@ -43,7 +43,12 @@ _PAGE_KINDS = (
     "health",
     "rivers",
     "inputs",
+    "check",
 )
+
+#: The keys of a ``check:`` page: the function to call, as ``"module:function"``, and
+#: the keyword arguments it is called with.
+CHECK_KEYS = ("call", "args")
 
 #: The ``draw:`` values a ``compare:`` page accepts: which
 #: :class:`~ocean_metrics.comparison.ComparisonSet` method draws it, with the page's
@@ -142,6 +147,24 @@ def check_draw(title: str, draw: str, contours: Any) -> None:
         )
 
 
+def check_call(title: str, call: Any) -> None:
+    """Raise unless ``call`` names a function as ``"package.module:function"``.
+
+    The one check of a ``check:`` page's ``call:``, called at load time (a value still
+    holding a ``{placeholder}`` is left for later) and again once placeholders are
+    filled, by :func:`ocean_metrics.suites.pages.expand`. Whether the module imports
+    is only known when the page runs.
+    """
+    if isinstance(call, str) and "{" in call:
+        return
+    module, _, name = call.partition(":") if isinstance(call, str) else ("", "", "")
+    if not module or not name or ":" in name or " " in call:
+        raise ValueError(
+            f"page {title!r}: check: call: {call!r} must name a function as "
+            '"package.module:function" (for example "halifax_checks.cfl:hotspots")'
+        )
+
+
 def check_diagnostic_draw(title: str, kind: str, draw: Any) -> None:
     """Raise unless ``draw`` names a figure of a ``health:``/``rivers:``/``inputs:`` page.
 
@@ -172,6 +195,10 @@ class RefreshSourceConfig(BaseModel):
     order, and where two give the same time step the later one wins -- the later glob of
     the list, within one glob the later path in sorted order
     (:func:`ocean_metrics.suites.run._refresh_sources`).
+
+    ``reference_date`` is the epoch of the files' time axis (``"2000-01-01"``), for
+    output whose ``ocean_time`` names none: it is written into the catalog entry, over
+    what the files would otherwise be read as.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -184,6 +211,7 @@ class RefreshSourceConfig(BaseModel):
     min_age: float | None = None
     subchunk: dict[str, int] | None = None
     label: str | None = None  # how figures name this source (entry metadata ``label``)
+    reference_date: str | None = None  # the time axis' epoch, when the files name none
 
     @field_validator("files")
     @classmethod
@@ -359,6 +387,14 @@ class PageConfig(BaseModel):
     :data:`HEALTH_DRAWS`/:data:`RIVER_DRAWS`). They take ``for_each:``, ``plot:`` and
     ``caption:`` but not ``then:`` or ``contours:``.
 
+    ``check`` runs a project's own check: ``{call: "package.module:function", args:
+    {...}}``. The function is imported (never evaluated from text) and called with
+    ``args`` as keyword arguments; it returns check records
+    (:class:`ocean_metrics.checks.CheckRecord`), which the page draws as a table. Its
+    module must be importable: installed, or its folder on ``sys.path``. ``args`` takes
+    ``{placeholders}`` from ``defaults:`` and ``for_each``. It takes ``for_each:`` and
+    ``caption:``, but not ``then:``, ``contours:``, ``draw:`` or ``plot:``.
+
     ``inputs`` draws the per-variable integrity table of
     :func:`ocean_metrics.input_integrity.input_health` over input files: a mapping with
     ``sources`` (catalog names, or ``{name, label, vars}`` mappings; nested lists are
@@ -401,6 +437,7 @@ class PageConfig(BaseModel):
     health: dict[str, Any] | None = None
     rivers: dict[str, Any] | None = None
     inputs: dict[str, Any] | None = None
+    check: dict[str, Any] | None = None
     for_each: dict[str, Any] | None = None
     plot: dict[str, Any] = Field(default_factory=dict)
     then: list[str | dict[str, Any]] | None = None
@@ -421,8 +458,8 @@ class PageConfig(BaseModel):
                     "section: (YAML reads that as null)"
                 )
             raise ValueError(
-                f"page {self.title!r} must have exactly one of field:/compare:/"
-                f"summary:/section:/XY:/TS:/health:/rivers:/inputs: -- found "
+                f"page {self.title!r} must have exactly one of "
+                f"{'/'.join(f'{k}:' for k in _PAGE_KINDS)} -- found "
                 f"{kinds or 'none'}{hint}"
             )
         return self
@@ -440,8 +477,9 @@ class PageConfig(BaseModel):
         "health",
         "rivers",
         "inputs",
+        "check",
     ]:
-        """Which page kind this is (``field``, ``compare``, ... ``inputs``)."""
+        """Which page kind this is (``field``, ``compare``, ... ``check``)."""
         for k in _PAGE_KINDS:
             if getattr(self, k) is not None:
                 return k  # type: ignore[return-value]
@@ -527,6 +565,34 @@ class PageConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_is_well_shaped(self) -> PageConfig:
+        if self.check is None:
+            return self
+        unknown = sorted(set(self.check) - set(CHECK_KEYS))
+        if unknown:
+            raise ValueError(
+                f"page {self.title!r}: check: has no key(s) {unknown} -- it takes "
+                f"{list(CHECK_KEYS)}"
+            )
+        if "call" not in self.check:
+            raise ValueError(
+                f'page {self.title!r}: check: needs call: "package.module:function"'
+            )
+        check_call(self.title, self.check["call"])
+        args = self.check.get("args", {})
+        if not isinstance(args, dict) and not (isinstance(args, str) and "{" in args):
+            raise ValueError(
+                f"page {self.title!r}: check: args: must be a mapping of keyword "
+                f"arguments, got {args!r}"
+            )
+        if self.plot:
+            raise ValueError(
+                f"page {self.title!r}: a check: page draws its records as a table -- it "
+                "takes no plot:"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _draw_is_compare_only_and_known(self) -> PageConfig:
         if self.draw is None:
             return self
@@ -572,6 +638,11 @@ class SuiteConfig(BaseModel):
     keeps reading from and adding to one particular directory across repeated runs. See
     "Caching" in ``docs/guide/suites.md``.
 
+    ``limits``, resolved the same way, names a site profile of limits
+    (:func:`ocean_metrics.limits.load`): its entries replace the shipped defaults of the
+    same name, and the checks are judged by the result. See "Limits" in
+    ``docs/guide/checks.md``.
+
     ``pdf_images`` picks how ``report.pdf`` stores the rasterized map images that are
     ~95% of its bytes: ``"lossless"`` (the default, matplotlib's own output, untouched)
     or ``"jpeg"`` (re-encoded afterwards with Ghostscript -- see
@@ -591,6 +662,7 @@ class SuiteConfig(BaseModel):
     pdf_images: Literal["lossless", "jpeg"] = "lossless"
     cache: bool = True
     cache_dir: str | None = None
+    limits: str | None = None
     refresh: RefreshConfig | None = None
     catalog_search_paths: list[str] = Field(default_factory=list)
     defaults: dict[str, Any] = Field(default_factory=dict)
@@ -614,11 +686,11 @@ class SuiteConfig(BaseModel):
                 )
         return v
 
-    @field_validator("cache_dir")
+    @field_validator("cache_dir", "limits")
     @classmethod
-    def _cache_dir_not_blank(cls, v: str | None) -> str | None:
+    def _path_not_blank(cls, v: str | None, info) -> str | None:
         if v is not None and not v.strip():
-            raise ValueError(f"cache_dir: must be a non-empty path, got {v!r}")
+            raise ValueError(f"{info.field_name}: must be a non-empty path, got {v!r}")
         return v
 
     @model_validator(mode="after")

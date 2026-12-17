@@ -1,0 +1,298 @@
+# Checks and the verdict
+
+A check judges something about a run or its inputs: NaN in the output, a value out of
+range, a forcing field that stopped changing. Every check reports what it found the
+same way, as check records, and a suite run gives one verdict from all of them. A
+workflow such as a C-Star workplan reads the verdict to decide whether a run goes on.
+
+## Check records
+
+[`om.health`, `om.rivers` and `om.input_health`](run-health.md) each return their
+findings as records:
+
+```python
+import ocean_metrics as om
+from ocean_metrics import checks
+
+h = om.health("my_run")
+records = h.checks()
+checks.verdict(records)        # "pass", "info", "report", "unevaluated" or "stop"
+for r in records:
+    if r.level != "pass":
+        print(checks.describe(r))
+```
+
+A record ({class}`~ocean_metrics.checks.CheckRecord`) has these fields:
+
+| Field | What it holds |
+|---|---|
+| `id` | the check that made it: `health.range`, `inputs.nonfinite`, `rivers.placement` |
+| `source` | what it read: a catalog source, a file or a folder |
+| `quantity` | the variable judged (`temp`, `KE`, `river_volume`), or `(all)` |
+| `value` | the number judged: a share of cells in percent, a count, a ratio. `None` when the check has no number; a NaN is kept as `None` and makes the record `unevaluated`, unless its check said `stop` |
+| `where` | where the finding is: `time`, `lon`, `lat`, `depth` of the worst case |
+| `when` | the window the check covered, `start/end` |
+| `limit` | the limit that judged it, with its `basis` (why that number) |
+| `level` | `pass`, `info`, `report`, `stop`, or `unevaluated` |
+| `message` | what was found, in words |
+
+A check also writes a `pass` record for each variable it looked at and found nothing
+wrong with, so "checked and fine" is never confused with "not checked".
+
+## Levels and the verdict
+
+| Level | Means |
+|---|---|
+| `pass` | checked, within its limit |
+| `info` | worth knowing, not wrong (a forcing field that is constant everywhere) |
+| `report` | outside the report limit: someone should look |
+| `stop` | outside the stop limit: a run that gates on its checks should not go on |
+| `unevaluated` | the check could not say: its value was NaN, its data could not be read, or the page failed |
+
+The verdict is the worst level of all records, in the order `pass`, `info`, `report`,
+`unevaluated`, `stop`. A check that could not say anything is never a pass, and never
+stops a run by itself.
+
+Which level a finding gets is decided by the [limits](#limits), not by the code. (A few
+detection details stay in the code: a sudden step must also change a series by 0.1%,
+and a boundary-layer depth is bounded by the deepest water column around its cell,
+plus 1%, since ROMS' KPP smooths it across neighboring cells.) The shipped
+defaults give:
+
+- **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
+- **`info`:** an input field that is constant at every cell and step, and a field the model never computed (see `missing_value` below).
+- **`report`:** everything else a check finds: values out of range in more than 0.1% of ocean cells, copies, all-zero fields, repeated restarts, sudden steps, rivers without a grid cell.
+
+## In a suite
+
+Every `health:`, `rivers:` and `inputs:` page adds its scan's records once, however many
+of its figures the suite draws, and every `check:` page adds the records of a project's
+own check ([Adding a check](#adding-a-check)). A run writes them to `checks.json` in the report folder:
+
+```json
+{
+  "complete": true,
+  "verdict": "report",
+  "counts": {"pass": 212, "info": 1, "report": 3, "unevaluated": 0, "stop": 0},
+  "limits": {"profile": "built-in", "file": null, "sha256": null},
+  "modes": null,
+  "checks": [{"id": "health.range", "source": "my_run", "quantity": "NO3", "...": "..."}]
+}
+```
+
+The records are listed worst first. `modes` says whether the run was a test (`--smoke`,
+`--only`), so a test-mode verdict is never taken for a real one. A run removes the previous
+run's `checks.json` as it starts, and a run that stops partway leaves `"complete": false`,
+no verdict, and the records it had made, so a `stop` found before the failure is kept. The run log ends
+with the verdict and one line per record that is not `pass` or `info`.
+
+From Python, {func}`~ocean_metrics.suites.run.run_suite` returns the same:
+
+```python
+from ocean_metrics.suites.run import run_suite
+
+result = run_suite("mid-run-check.yaml")
+result.verdict        # the worst level; None for a suite with no check page
+result.checks         # the records
+result.checks_file    # <report folder>/checks.json
+result.exit_code      # whether the pages drew: not the verdict
+```
+
+A check page that fails, or whose source cannot be read, adds an `unevaluated` record
+(`id` `health.page`, `inputs.page`, `rivers.page` or `check.page`). The exit code keeps its meaning: it
+says whether the pages drew (see [Running a report](suites.md#running-a-report)), and
+the verdict says what the checks found.
+
+## Adding a check
+
+A check of your own is a Python function that returns check records. A suite runs it
+from a `check:` page and judges its records with everything else.
+
+**1. Write the function** in a module of your project, for example
+`halifax_checks/cfl.py`:
+
+```python
+from ocean_metrics.checks import CheckRecord
+
+
+def hotspots(log: str, band: int = 10) -> list[CheckRecord]:
+    """Count cells near an open boundary with CFL > 1 in many logged steps."""
+    cells = count_boundary_hotspots(log, band)  # your own code
+    return [
+        CheckRecord(
+            id="halifax.cfl_hotspots",
+            source=log,
+            quantity="cfl_hotspot_cells",
+            value=len(cells),
+            message=f"{len(cells)} cell(s) within {band} cells of an open boundary "
+            "with CFL > 1 in at least 5 steps",
+        )
+    ]
+```
+
+Give each record the `id` of your check, what it read as `source`, and the number it
+measured as `value`, and leave its level to the limits (step 2). Return one record per
+thing measured, including the ones that will pass. A value that is NaN is never a pass:
+the record becomes `unevaluated` (unless the function said `stop`, which stands). A
+function may set `level=` itself; a limits entry for its `id` overrides that whenever the
+record has a number, but never makes an `unevaluated` record anything else.
+
+**2. Add its limit** to your site's limits file, under `checks:` and the record's `id`:
+
+```yaml
+checks:
+  halifax.cfl_hotspots:
+    report: {above: 0}
+    stop: {above: 5}
+    basis: "D35: a CFL hotspot near an open boundary grows into a blow-up."
+```
+
+The entry's name must be the record's `id` exactly. A `checks:` rule judges the one
+number with `below:` and `above:` (both strict: `above: 0` means more than 0); `where:`
+and `share_pct:` are for `ranges:`. A record with no level and no limit is
+`unevaluated`, so a check never passes by default.
+
+**3. Make the module importable.** Install your project's checks into the environment,
+or put the folder that holds `halifax_checks/` on `sys.path` (`PYTHONPATH`, or the
+workflow that runs the suite). Each run imports a check run from a folder afresh, with
+every module of its top-level package, so an edited check (or helper beside it) is the
+one that runs; keep a project's checks in one package. A check installed into the
+environment, or a package the program running the suite had imported itself, is
+imported once per process. `checks.json` records each check's file and
+its sha256.
+
+**4. Add a page** to the suite, and point it at the limits file:
+
+```yaml
+limits: halifax-limits.yaml
+defaults:
+  logs: /runs/halifax/tasks/child-03/logs
+
+pages:
+  - title: "CFL hotspots near the open boundaries"
+    check:
+      call: "halifax_checks.cfl:hotspots"
+      args: {log: "{logs}/roms.out", band: 10}
+```
+
+`call` names the function as `"package.module:function"`; it is imported, never
+evaluated from text. `args` are its keyword arguments, and all the function is given:
+anything it needs to know (a log, a folder, a source name, a threshold of its own) goes
+there. They take `{placeholders}` from `defaults:` and `for_each` like any page: `"{logs}"`
+alone keeps the default's own value (a list stays a list), and inside a longer string it
+is filled in. Write a literal brace as `{{`.
+
+The page draws the records as a table in the report, and they go into `checks.json`
+and the verdict. A function that cannot be imported, raises, or returns something that
+is not check records fails the page, and the run records it as `unevaluated`
+(`check.page`); so does a function that returns no records, or calls `sys.exit`. A
+single record that cannot be written as JSON (an object in its `where`) is replaced by
+an `unevaluated` one, and the check's other records stand.
+
+Before a check judges a run, give it a test with a known answer: a log or a field where
+you know what it must find.
+
+## Limits
+
+Every number a check judges is judged against a limit read from a YAML file, never one
+written in the code. ocean-metrics ships its defaults
+([`limits.yaml`](https://github.com/CWorthy-ocean/ocean-metrics/blob/main/ocean_metrics/limits.yaml));
+a suite's `limits:` key names your site's file, whose entries replace the defaults of
+the same name. The path is absolute or relative to the suite file.
+
+A limits file has three sections:
+
+| Section | Keyed by | Judges |
+|---|---|---|
+| `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, `*` for any other | the value of every ocean cell |
+| `rivers` | tracer of the river forcing; `*` for any other | the values river water carries |
+| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`) | the `value` of a check's record |
+
+Each entry has `info`, `report` and `stop` rules (one rule, or a list) and a `basis`,
+the reason for its numbers, which every record judged by it carries. A rule says
+which values are outside it: `below`, `above`, or both. The level is the most severe one
+whose rule is broken.
+
+In `ranges`, a rule is applied to every ocean cell. Two more keys say how:
+
+- `share_pct`: how much of the cells (percent) may be outside at a step before the rule applies. The defaults report a range broken in more than 0.1% of the cells, so a tracer that dips just below zero in a few cells is not reported. Without it, one cell is enough.
+- `where`: which cells the rule counts, by the depth of the bottom: `bottom_deeper_than` or `bottom_shallower_than`, in meters.
+
+An entry, beside its rules, may give `missing_value`: a value the model writes where it
+does not compute. The shipped `pH` entry has `missing_value: 0`, since MARBL writes pH 0
+where it does not run. Cells holding that value are left out of the range counts and the
+statistics, and are not taken for NaN. Where they are, decides what is said:
+
+- On the domain's edge ring, where ucla-roms never runs MARBL: nothing; it is expected.
+- Off the ring, in a field computed elsewhere (a tile, or a whole restart, MARBL did not
+  run): `health.not_computed` (`inputs.not_computed` for an input file), `report` by
+  default; its value is the percent of the ocean cells off the ring holding it.
+- In every ocean cell of every restart (the abiotic carbonate system switched off):
+  `health.never_computed`, `info` by default, in place of the range, copy, all-zero and
+  repeat checks; the field still gets `health.nonfinite`. A field that should have been
+  computed but never was reads the same: look at the record if MARBL was on.
+
+Telling land from cells left out takes the grid's land mask: an input file scanned
+without one has its `inputs.not_computed` record `unevaluated`.
+
+A site file's own `pH` entry replaces the shipped one whole, `missing_value` included:
+copy `missing_value: 0` into it, or MARBL's edge ring is reported out of range.
+
+The shipped `*` entry treats a variable as a concentration: it reports one below zero.
+A signed variable (a velocity, a flux, a difference) needs an entry of its own, or it
+is reported as negative. The shipped file has entries for the signed variables of
+ucla-roms' restarts, averages, CDR and surface-flux output, MARBL's diagnostics and
+tidal files. It has none for the budget terms of ucla-roms' diagnostics output
+(`u_adv`, `temp_advx`, `DIC_mixz`, ...): a page that reads that file needs a site
+entry for each. A `negative` problem on a variable that is not a concentration means an entry
+is missing.
+
+Halifax's rule (D41), "temperature below -2 °C stops the run, except in cells shallower
+than 20 m, where it is reported unless below -3 °C":
+
+```yaml
+ranges:
+  temp:
+    report: {below: -2.0, above: 25.0}
+    stop:
+      - {below: -2.0, where: {bottom_deeper_than: 20}}
+      - {below: -3.0}
+      - {above: 25.0}
+    basis: "D41: shelf water near freezing; daily means in shallow cells may dip below -2 C."
+```
+
+A cell at -2.1 °C over 25 m of water stops; the same over 15 m is reported; -3.1 °C
+stops anywhere.
+
+From Python, pass limits to a check with `limits=`:
+
+```python
+import ocean_metrics as om
+from ocean_metrics import limits
+
+site = limits.load("halifax-limits.yaml")   # the defaults, with this file over them
+h = om.health("my_run", limits=site)
+```
+
+A run copies the limits in force into its report folder as `limits.yaml`, and
+`manifest.json` and `checks.json` record the site file and the sha256 of it and of the
+shipped defaults, so a verdict can always be traced to the numbers that gave it.
+
+**Changing a limit.** The scans' cached counts are keyed by the rules they counted
+against: a range rule's bounds and `where` (and the bottom depth, for a rule with a
+`where`). A change to those recounts on the next run: for model output every variable of
+every restart scanned, since a restart is cached whole, so on a large run it costs the
+first scan's time again; for input files only the variables it covers. A changed
+`share_pct`, basis or `checks:` entry only rejudges the counts already made. That is the
+way back after a `stop`: change the limit (with its basis), and run the check again.
+
+**Mistakes in a site file.** A rule with a bound that is not a finite number, a
+`share_pct` outside 0 to 100, a `ranges:` entry named with a boundary side (`temp_south`:
+the side is dropped before a lookup, so name it `temp`), a `checks:` entry for a check
+judged by its ranges (`health.range`), a `health.step` entry with no `above:`, and a
+`missing_value` that is not a finite number, or is given on `*` or outside `ranges:`,
+are refused when the file loads, as is a `share_pct` of 100 or more. A name that nothing in
+the run looks up (a misspelled variable or check id, or an entry for another suite's
+pages) cannot be told from a project's own, so a run lists, in its log, every entry of
+the site file that judged nothing in it. A `where:` rule that counts no cell (no water
+that deep) does not apply.
