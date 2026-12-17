@@ -2783,10 +2783,16 @@ def _reduce_dim(
         # (mirroring groupby's own `is_time_dim` guard): a resample on some other
         # axis has no business being fanned as a period the way a profile
         # comparison fans a time one (see TIME_RESAMPLE_ATTR/is_time_fold_coord).
+        # The one attr that must go is a reader's statement of where each stamp
+        # falls in its period (align.STAMP_ATTR): resample labels its bins its own
+        # way, so a ROMS average's "center" would place every new label wrongly.
+        from ocean_metrics.align import STAMP_ATTR
+
         coord = out.coords.get(target)
         if coord is not None:
             var = coord.variable.copy(deep=False)
-            var.attrs = {**var.attrs, TIME_RESAMPLE_ATTR: str(freq)}
+            kept = {k: v for k, v in var.attrs.items() if k != STAMP_ATTR}
+            var.attrs = {**kept, TIME_RESAMPLE_ATTR: str(freq)}
             out = out.assign_coords({target: var})
 
     out.attrs = {**attrs, **out.attrs}  # reductions drop attrs; units must survive

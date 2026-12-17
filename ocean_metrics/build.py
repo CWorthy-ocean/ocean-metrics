@@ -1615,6 +1615,36 @@ def _decode_times(ds, var):
     return decode_relative_time(vals, per, epoch)
 
 
+def _averaging_span(ds, var):
+    """Return ``[first window start, last window end]`` of ROMS averages, else ``None``.
+
+    Only for output that carries each record's window (see
+    :func:`ocean_metrics.roms.record_windows`), read in the time variable ``var``'s
+    own unit and epoch, the way :func:`_decode_times` reads it. ``None`` for anything
+    else, including a time axis that already decodes as datetimes and a source whose
+    records are only partly windowed.
+    """
+    import numpy as np
+
+    from ocean_metrics.roms import record_windows, time_epoch, time_unit_seconds
+
+    words = str(var.attrs.get("units", "")).split()
+    per = time_unit_seconds(words[0]) if words else None
+    epoch = time_epoch(var.attrs, {})
+    if per is None or epoch is None or var.dtype.kind == "M":
+        return None
+    try:
+        windows = record_windows(ds, per, epoch)
+    except ValueError:
+        # windows on some records only: reading the entry raises that, with the read
+        # that hits it, so the probe leaves coverage to the stamps
+        return None
+    if windows is None:
+        return None
+    begin, end = windows
+    return np.array([begin.min(), end.max()])
+
+
 # ---------------------------------------------------------------------- featureType
 
 #: CF standard-name modifiers (Appendix C). A ``standard_name`` of "<name> <modifier>"
@@ -2620,6 +2650,10 @@ def _probe(
 
     if coords["time"] is not None:
         t = _decode_times(ds, coords["time"])
+        if (span := _averaging_span(ds, coords["time"])) is not None:
+            # ROMS averages that carry their windows cover the first window's start
+            # to the last one's end, not just the stamps (written at window ends)
+            t = span
         if t is not None and t.size:
             if t.dtype.kind == "M" and time_zone.tzinfo_of(declared) is not None:
                 # The file's clock readings are local time in the declared zone, and

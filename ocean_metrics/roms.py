@@ -36,6 +36,9 @@ from typing import Any
 import numpy as np
 import xarray as xr
 
+from ocean_metrics import _stacklevel
+from ocean_metrics.align import BIN_ANCHORS, STAMP_ATTR
+
 __all__ = [
     "AREA_COORD",
     "FREE_SURFACE_NAMES",
@@ -202,6 +205,27 @@ TIME_UNIT_SECONDS = {
     "days": 86400,
 }
 
+#: The variables beside ``ocean_time`` that hold each averaged record's window,
+#: ``(avg_begin_time, avg_end_time]``, in ``ocean_time``'s units. ucla-roms writes them
+#: in ``_cdr`` output from 0.13.1 and in every averages file from 0.16.0 (physics
+#: ``_avg``, ``_bgc_avg``, ``_bgc_dia_avg``). A ``_cdr`` file written without averaging
+#: defines both and leaves every record at the fill value: it holds snapshots. A
+#: ``_cdrgas`` bracket record has begin equal to end: an instant, kept at its time.
+AVG_WINDOW_VARIABLES = ("avg_begin_time", "avg_end_time")
+
+#: The catalog-entry key that says where an averaged record's stamp falls in its window,
+#: one of :data:`ocean_metrics.align.BIN_ANCHORS`, for output with no
+#: :data:`AVG_WINDOW_VARIABLES` (ucla-roms before 0.16.0). ucla-roms stamps physics
+#: ``_avg`` records mid-window and ``_bgc_avg``, ``_bgc_dia_avg`` and ``_cdr`` records at
+#: the window end. A file's own windows win over this key, and a history or restart
+#: file, whose records are snapshots, ignores it.
+TIME_STAMP_KEY = "time_stamp"
+
+#: A window value this large is a fill. ucla-roms sets no ``_FillValue`` on the window
+#: variables, so xarray passes the netCDF default for a double (about 9.97e36) through
+#: as a number, not as NaN.
+_WINDOW_FILL_FLOOR = 1e30
+
 
 def time_epoch(attrs: dict[str, Any], meta: dict[str, Any]) -> str | None:
     """Return the ``YYYY-MM-DD`` epoch a ROMS time counts from, else ``None``.
@@ -233,18 +257,27 @@ def decode_relative_time(values, per: int, epoch: str) -> np.ndarray:
     """Return ``epoch + values`` as ``datetime64[s]``, each value counting ``per`` s.
 
     ``per`` is :func:`time_unit_seconds` of the unit and ``epoch`` a ``YYYY-MM-DD``
-    date (:func:`time_epoch`). Whole seconds are added exactly; other units are
-    rounded to the second.
+    date (:func:`time_epoch`). Integers are added exactly; anything else is rounded to
+    the nearest second, so a stored 86399.9999999 s is the midnight it stands for, not
+    23:59:59 (a cast alone truncates). NaN stays NaT.
     """
     values = np.asarray(values)
-    if per == 1:
-        return np.datetime64(epoch) + values.astype("timedelta64[s]")
-    secs = np.round(values.astype("float64") * per).astype("timedelta64[s]")
-    return np.datetime64(epoch) + secs
+    if values.dtype.kind in "iu":
+        secs = values.astype("int64") * per
+    else:
+        secs = np.round(values.astype("float64") * per)
+    return np.datetime64(epoch) + secs.astype("timedelta64[s]")
 
 
 def _decode_time(ds: xr.Dataset, meta: dict[str, Any]) -> xr.Dataset:
-    """Decode the ROMS time coordinate (non-CF '<seconds|hours|days> since <date>')."""
+    """Decode the ROMS time coordinate (non-CF '<seconds|hours|days> since <date>').
+
+    The values count the entry's ``time_units`` from :func:`time_epoch`: the entry's
+    ``reference_date``, else the date the coordinate itself states ("Time since
+    2000/01/01"). Every unit reads the epoch that way, and one that names none is an
+    error. Averaged output is then stamped at the middle of each record's window
+    (:func:`_record_times`).
+    """
     tcoord = meta.get("time_coord", "ocean_time")
     tdim = meta.get("time_dim", "time")
     if tcoord not in ds.variables:
@@ -266,19 +299,139 @@ def _decode_time(ds: xr.Dataset, meta: dict[str, Any]) -> xr.Dataset:
             f"Unsupported time_units {units!r} "
             "(expected seconds, minutes, hours or days)."
         )
-    if per == 1:
-        epoch = meta.get("reference_date", "2000-01-01")
-    else:
-        # hours/days: the epoch is the entry's, else the one the coordinate itself
-        # states
-        epoch = time_epoch(ds[tcoord].attrs, meta)
-        if epoch is None:
-            raise ValueError(
-                f"Cannot decode {tcoord!r} in {units!r}: no 'reference_date' in the "
-                "entry and no 'since <date>' in the coordinate's units or long_name."
+    epoch = time_epoch(ds[tcoord].attrs, meta)
+    if epoch is None:
+        raise ValueError(
+            f"Cannot decode {tcoord!r} in {units!r}: no 'reference_date' in the "
+            "entry and no 'since <date>' in the coordinate's units or long_name."
+        )
+    times, attrs = _record_times(ds, tcoord, per, epoch, meta)
+    return ds.assign_coords(time=(tdim, times, attrs))
+
+
+def _file_type_says(ds: xr.Dataset, word: str) -> bool:
+    """Whether the file's global ``type`` contains ``word`` ("average", "history")."""
+    return word in str(ds.attrs.get("type", "")).casefold()
+
+
+def _named_average(da: xr.DataArray) -> bool:
+    """Whether a variable's ``long_name`` marks it a period mean (``avg_Alkalinity``)."""
+    return str(da.attrs.get("long_name", "")).startswith("avg_")
+
+
+def _says_averaged(ds: xr.Dataset) -> bool:
+    """Whether the file says its records are period means (see _stamp_time_semantics).
+
+    ROMS says so only in passing: an averages file's ``type`` contains "average", and
+    a biogeochemical variable's ``long_name`` starts with ``avg_``. A ``_cdr`` file
+    says neither.
+    """
+    return _file_type_says(ds, "average") or any(
+        _named_average(da) for da in ds.data_vars.values()
+    )
+
+
+def record_windows(
+    ds: xr.Dataset, per: int, epoch: str
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return each record's averaging window ``(begin, end)`` as ``datetime64[s]``.
+
+    Read from :data:`AVG_WINDOW_VARIABLES` in ``ocean_time``'s unit (``per`` seconds,
+    :func:`time_unit_seconds`) and ``epoch`` (:func:`time_epoch`). ``None`` when the
+    file has no window variables or every record is a fill (snapshots). Raises when
+    some records have a window and others do not.
+    """
+    begin_name, end_name = AVG_WINDOW_VARIABLES
+    if begin_name not in ds.variables or end_name not in ds.variables:
+        return None
+    begin = np.asarray(ds[begin_name].values, dtype="float64")
+    end = np.asarray(ds[end_name].values, dtype="float64")
+    windowed = (
+        np.isfinite(begin)
+        & np.isfinite(end)
+        & (np.abs(begin) < _WINDOW_FILL_FLOOR)
+        & (np.abs(end) < _WINDOW_FILL_FLOOR)
+        & (begin <= end)
+    )
+    if not windowed.any():
+        return None
+    if not windowed.all():
+        raise ValueError(
+            f"{int((~windowed).sum())} of the {windowed.size} records have no averaging "
+            f"window in {begin_name}/{end_name} (a fill value, or a begin after the "
+            "end) and the rest have one: the source mixes averaged and instantaneous "
+            "records, as output from runs with different averaging settings would. "
+            "Make one catalog entry for each."
+        )
+    return decode_relative_time(begin, per, epoch), decode_relative_time(
+        end, per, epoch
+    )
+
+
+def _record_times(
+    ds: xr.Dataset, tcoord: str, per: int, epoch: str, meta: dict[str, Any]
+) -> tuple[np.ndarray, dict[str, str]]:
+    """Return each record's time and the ``time`` coordinate's attrs.
+
+    An averaged record is stamped at the middle of its window, and the attrs then
+    declare that (:data:`ocean_metrics.align.STAMP_ATTR` is ``"center"``), so binning
+    does not guess it from the stamps. Where the window comes from:
+
+    - **The file's own window** (:func:`record_windows`, ucla-roms 0.16.0 on): the
+      midpoint of ``avg_begin_time`` and ``avg_end_time``. If every record is a fill,
+      the file holds snapshots and keeps ``ocean_time``.
+    - **The entry's** :data:`TIME_STAMP_KEY`, for a file without them: the stamp moves
+      to the middle by half the median record spacing ("start" forward, "end" back,
+      "center" stays). A history or restart file ignores it.
+    - **Neither**: the stamps are kept as written. An averages file then warns that
+      nothing says where its stamps fall, since a guess can put each record a whole
+      window late.
+    """
+    stamps = decode_relative_time(ds[tcoord].values, per, epoch)
+    centered = {STAMP_ATTR: "center"}
+    begin_name, end_name = AVG_WINDOW_VARIABLES
+    if begin_name in ds.variables and end_name in ds.variables:
+        windows = record_windows(ds, per, epoch)
+        if windows is None:
+            return stamps, {}
+        begin, end = windows
+        return begin + (end - begin) // 2, centered
+
+    if _file_type_says(ds, "history") or _file_type_says(ds, "restart"):
+        return stamps, {}
+    declared = meta.get(TIME_STAMP_KEY)
+    if declared is None:
+        if _says_averaged(ds):
+            warnings.warn(
+                f"these ROMS averages have no {begin_name}/{end_name} (ucla-roms "
+                f"before 0.16.0) and the catalog entry declares no {TIME_STAMP_KEY}, "
+                "so each record keeps the time it was written with, and where that "
+                "falls in its averaging window is guessed from the stamps. ucla-roms "
+                "stamps physics _avg records mid-window and _bgc_avg and _cdr records "
+                "at the window end, which the guess reads as the start: a whole window "
+                f"late. Declare {TIME_STAMP_KEY}='center' or 'end' on the entry.",
+                stacklevel=_stacklevel.find(),
             )
-    times = decode_relative_time(ds[tcoord].values, per, epoch)
-    return ds.assign_coords(time=(tdim, times))
+        return stamps, {}
+    if declared not in BIN_ANCHORS:
+        raise ValueError(
+            f"{TIME_STAMP_KEY}={declared!r} is not one of {list(BIN_ANCHORS)}: it says "
+            "where each averaged record's time falls in its averaging window."
+        )
+    if declared == "center":
+        return stamps, centered
+    known = np.sort(stamps[~np.isnat(stamps)])
+    steps = np.diff(known).astype("int64")
+    steps = steps[steps > 0]
+    if not steps.size:
+        raise ValueError(
+            f"{TIME_STAMP_KEY}={declared!r} needs the length of the averaging window, "
+            "which is read from the spacing of the records, and this source has "
+            f"{known.size} distinct record time(s). Read more records, or use output "
+            f"that carries {begin_name}/{end_name} (ucla-roms 0.16.0 and later)."
+        )
+    half = np.round(np.median(steps) / 2).astype("int64").astype("timedelta64[s]")
+    return (stamps + half if declared == "start" else stamps - half), centered
 
 
 def _average_to_rho(da: xr.DataArray, stagger_dim: str, rho_dim: str) -> xr.Variable:
@@ -722,19 +875,33 @@ def _stamp_time_semantics(ds: xr.Dataset, meta: dict[str, Any]) -> xr.Dataset:
     or any variable of an averages file; a variable that already has ``cell_methods``
     keeps it, and one this cannot place is left alone. The variable's own ``avg_`` is
     the more specific statement, so it wins over the file's.
+
+    The ``time`` coordinate :func:`_record_times` built settles files that say neither,
+    such as ``_cdr`` output. Records it stamped mid-window (the coordinate carries
+    :data:`ocean_metrics.align.STAMP_ATTR`) are means. A file that has
+    :data:`AVG_WINDOW_VARIABLES` but no such stamp had every window filled (a mix
+    raises there), so it holds snapshots. The window variables themselves are left
+    alone.
     """
-    kind = str(ds.attrs.get("type", "")).casefold()
+    averages, history = _file_type_says(ds, "average"), _file_type_says(ds, "history")
     tdim = meta.get("time_dim", "time")
+    time = ds.coords.get("time")
+    if time is not None and STAMP_ATTR in time.attrs:
+        records = "mean"
+    elif all(name in ds.variables for name in AVG_WINDOW_VARIABLES):
+        records = "point"
+    else:
+        records = None
     stamped = {}
     for name in ds.data_vars:
         da = ds[name]
         if tdim not in da.dims and "time" not in da.dims:
             continue
-        if "cell_methods" in da.attrs:
+        if "cell_methods" in da.attrs or name in AVG_WINDOW_VARIABLES:
             continue
-        if str(da.attrs.get("long_name", "")).startswith("avg_") or "average" in kind:
+        if _named_average(da) or averages or records == "mean":
             methods = "time: mean"
-        elif "history" in kind:
+        elif history or records == "point":
             methods = "time: point"
         else:
             continue

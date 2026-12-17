@@ -14351,8 +14351,10 @@ def compare(
         Optional float widening a ``"nearest"`` time/position match.
         ``None`` (default) uses each matcher's own built-in tolerance.
     bin_anchor
-        One of ``"auto"`` (default, inferred from the axis's own stamps),
-        ``"center"``, ``"start"``, or ``"end"`` -- whether each step marks
+        One of ``"auto"`` (default: as the source declares it, which ROMS
+        averages do, else inferred from the axis's own stamps; see
+        :func:`ocean_metrics.align.bin_anchor_of`), ``"center"``, ``"start"``,
+        or ``"end"`` -- whether each step marks
         the middle or an edge of its bin when matching with
         ``time_method="mean"``.
     min_coverage
