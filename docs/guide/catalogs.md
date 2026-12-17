@@ -245,6 +245,8 @@ The first call runs `build_kerchunk` and `build_catalog`, and records what it bu
   which, rebuilds, and calls `om.cache.clear()`, because the cache is keyed on the catalog
   definition, not the data (see [caching](caching.md#the-key-is-identity-not-content)).
   It also clears when it finds a catalog with no record.
+- **Its references were built by an older ocean-metrics that reads them differently:**
+  it rebuilds them once and clears the cache.
 - **A file still being written** is skipped and no record is written, so the next call
   rebuilds.
 

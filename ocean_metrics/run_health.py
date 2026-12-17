@@ -82,7 +82,9 @@ __all__ = ["HEALTH_DRAWS", "HEALTH_VERSION", "RunHealth", "health"]
 #: Bumped when the statistics a step records, or how they are computed, change, so a
 #: cached step from before is not served as one from after. Part of every step's key.
 #: 3: sums taken a block of levels at a time, in numpy (the last bits of a total move).
-HEALTH_VERSION = 3
+#: 4: netCDF-3 output read through a reference keeps its zeros, which read as NaN and
+#: were counted as non-finite (:func:`ocean_metrics.build._netcdf3_fills`).
+HEALTH_VERSION = 4
 
 #: About how many bytes of one variable a scan block holds: the unit a health step
 #: reads and reduces at a time, one per thread (:func:`_workers`).
